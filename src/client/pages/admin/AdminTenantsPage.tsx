@@ -1,26 +1,56 @@
-import { Users } from "lucide-react";
+import { Building2, Pencil, Trash2, Users } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, Navigate } from "react-router";
-import { Badge, Card, ProGate, Skeleton } from "@/client/components";
+import { Link, Navigate, useSearchParams } from "react-router";
+import {
+  Badge,
+  Button,
+  Card,
+  Skeleton,
+  StrongConfirmModal,
+  type StrongConfirmPayload,
+  useModalController,
+  useToast,
+} from "@/client/components";
+import { CreateTenantModal } from "@/client/components/admin/CreateTenantModal";
+import {
+  EditTenantModal,
+  type EditTenantPayload,
+} from "@/client/components/admin/EditTenantModal";
 import { useAuth } from "@/client/contexts/AuthContext";
+import { notifyTenantsChanged } from "@/client/lib/activeTenant";
 import { api } from "@/client/lib/api";
+import { apiErrorMessage } from "@/client/lib/apiError";
 import { formatDate } from "@/client/lib/utils";
 
-// Single-tenant Tenants tab: lists the tenant created at /setup, read-only, with an upgrade gate
-// where multi-tenant management would be. Creating and managing multiple tenants requires Pro.
+// Tenants tab (SUPER_ADMIN only): the full tenant list with user counts and a create action.
+// Each row links to the Users tab pre-filtered to that tenant.
 type TenantsData = Awaited<
   ReturnType<typeof api.api.admin.tenants.get>
 >["data"];
 type TenantRow = NonNullable<TenantsData>["tenants"][number];
 
-const TENANT_SKELETON_KEYS = ["tenant-0", "tenant-1", "tenant-2"];
+// Static keys so the skeleton rows don't key off the array index.
+const TENANT_SKELETON_KEYS = [
+  "tenant-0",
+  "tenant-1",
+  "tenant-2",
+  "tenant-3",
+  "tenant-4",
+  "tenant-5",
+];
 
 export function AdminTenantsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const { showToast } = useToast();
   const [tenants, setTenants] = useState<TenantRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const createTenantModal = useModalController();
+  const editTenantModal = useModalController<EditTenantPayload>();
+  const deleteTenantModal = useModalController<StrongConfirmPayload>();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { open: openCreateTenant } = createTenantModal;
 
   const fetchTenants = useCallback(async () => {
     setLoading(true);
@@ -36,6 +66,60 @@ export function AdminTenantsPage() {
     void fetchTenants();
   }, [fetchTenants]);
 
+  // Open the create dialog when arrived via the header "Create tenant" shortcut (?create=1),
+  // then strip the param so a refresh/back doesn't reopen it.
+  useEffect(() => {
+    if (searchParams.get("create") !== "1") return;
+    openCreateTenant();
+    const next = new URLSearchParams(searchParams);
+    next.delete("create");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams, openCreateTenant]);
+
+  // Irreversible: deletes the tenant and ALL its data (cascade). Confirm by re-typing the tenant
+  // name + the acting super-admin's password.
+  function openDeleteTenant(tenant: TenantRow) {
+    deleteTenantModal.open({
+      title: t("tenant.delete", "Delete tenant"),
+      warning: t(
+        "tenant.deleteWarning",
+        "This permanently deletes the tenant and ALL its data: users, agents, conversations, integrations, credentials and analytics. It cannot be undone.",
+      ),
+      backupNote: t(
+        "tenant.deleteBackup",
+        "Recommended: export any data you need before continuing.",
+      ),
+      confirmPhrase: tenant.name,
+      confirmLabel: t("tenant.deleteConfirm", "Type {{name}} to confirm", {
+        name: tenant.name,
+      }),
+      actionLabel: t("tenant.delete", "Delete tenant"),
+      onConfirm: async (password) => {
+        const { error } = await api.api.v1
+          .tenants({ id: tenant.id })
+          .delete({ confirmName: tenant.name, password });
+        if (error) {
+          showToast(
+            apiErrorMessage(error) ||
+              t(
+                "tenant.deleteError",
+                "Could not delete the tenant. Check your password and try again.",
+              ),
+            "error",
+          );
+          throw error;
+        }
+        showToast(t("tenant.deleted", "Tenant deleted."), "success");
+        void fetchTenants();
+        // Of the three mutations on this page, this is the only one that can invalidate the stored
+        // tenant selection, and it was the only one not announcing itself: the reconciler
+        // (useTenantList) listens for this and runs otherwise only on mount, so without it the
+        // header keeps the dead id and every request keeps carrying it until a reload by hand.
+        notifyTenantsChanged();
+      },
+    });
+  }
+
   // The Tenants tab is fleet-level; a tenant admin has no business here.
   if (user && user.role !== "SUPER_ADMIN") {
     return <Navigate to="/admin/users" replace />;
@@ -44,11 +128,27 @@ export function AdminTenantsPage() {
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-end">
-        <ProGate
-          feature="multiTenant"
-          triggerLabel={t("admin.createTenant", "Create tenant")}
-        />
+        <Button size="sm" onClick={() => createTenantModal.open()}>
+          <Building2 className="h-4 w-4" aria-hidden="true" />
+          {t("admin.createTenant", "Create tenant")}
+        </Button>
       </div>
+
+      <CreateTenantModal
+        modal={createTenantModal}
+        onCreated={() => {
+          void fetchTenants();
+        }}
+      />
+
+      <EditTenantModal
+        modal={editTenantModal}
+        onUpdated={() => {
+          void fetchTenants();
+        }}
+      />
+
+      <StrongConfirmModal modal={deleteTenantModal} />
 
       <Card>
         {loading ? (
@@ -127,6 +227,29 @@ export function AdminTenantsPage() {
                           <Users className="h-3.5 w-3.5" aria-hidden="true" />
                           {t("admin.viewUsers", "View users")}
                         </Link>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            editTenantModal.open({
+                              id: tenant.id,
+                              name: tenant.name,
+                            })
+                          }
+                          aria-label={t("common.edit", "Edit")}
+                          className="border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          {t("common.edit", "Edit")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openDeleteTenant(tenant)}
+                          aria-label={t("tenant.delete", "Delete tenant")}
+                          className="border-border text-text-secondary hover:bg-error/10 hover:text-error inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          {t("common.delete", "Delete")}
+                        </button>
                       </div>
                     </td>
                   </tr>

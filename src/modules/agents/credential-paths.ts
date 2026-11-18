@@ -71,6 +71,13 @@ export const SETTINGS_CREDENTIAL_PATHS = [
     sectionId: "gr-external",
     use: "apiKey",
   },
+  // The factual-grounding reviewer's own model, when it has one.
+  {
+    path: ["guardrails", "factualGrounding", "credentialRef"],
+    tab: "guardrails",
+    sectionId: "gr-grounding",
+    use: "apiKey",
+  },
   {
     path: ["memory", "compaction", "credentialRef"],
     tab: "behavior",
@@ -81,6 +88,12 @@ export const SETTINGS_CREDENTIAL_PATHS = [
     path: ["knowledge", "suggestionReview", "credentialRef"],
     tab: "knowledge",
     sectionId: "kb-review",
+    use: "apiKey",
+  },
+  {
+    path: ["choiceCheck", "credentialRef"],
+    tab: "tools",
+    sectionId: "tools-preconditions",
     use: "apiKey",
   },
   {
@@ -99,7 +112,7 @@ export const SETTINGS_CREDENTIAL_PATHS = [
   },
 ] as const satisfies ReadonlyArray<{
   path: readonly [keyof BehaviorSettingsPatch, ...string[]];
-  tab: "behavior" | "guardrails" | "knowledge" | "general";
+  tab: "behavior" | "guardrails" | "knowledge" | "general" | "tools";
   sectionId: string;
   // What the field DOES with the entry, and therefore which kinds can serve it (secretTypeFits).
   // Required, so a credential field added to this list cannot be silently exempted from the check:

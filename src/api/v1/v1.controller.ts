@@ -14,7 +14,7 @@ import { confirmStepUp, STEP_UP_PASSWORD_DESCRIPTION } from "@/api/lib/step-up";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import {
   dashboardFilterQuery,
-  KEPT_DAYS_NOTE,
+  METRICS_NOTE,
   parseDashboardFilter,
 } from "@/api/v1/dashboard.controller";
 import config from "@/config";
@@ -25,7 +25,6 @@ import { CHATWOOT_ID_RANGE } from "@/lib/number-range";
 import type { TenantContext } from "@/lib/tenancy";
 import { getDashboardCosts } from "@/modules/analytics/costs";
 import { DRILL_OUTCOMES } from "@/modules/analytics/drilldown";
-import { fromKeptDays } from "@/modules/analytics/rollup/answer";
 import {
   getInstanceMetrics,
   getKpis,
@@ -40,6 +39,7 @@ import {
   getConversationDetail,
   getConversationMedia,
   getConversationMessages,
+  getConversationToolResult,
   handoffConversation,
   listConversationAgentOptions,
   listConversations,
@@ -59,6 +59,7 @@ import { getTenant, listTenants, type TenantUpdate } from "./tenants.service";
 // `ErrorTranslationKey` (src/lib/errors.ts) makes a key that is missing here a type error at the
 // throw site rather than an English sentence on a pt-BR caller's screen.
 // translate('errors.conversationNotFound', 'Conversation not found.')
+// translate('errors.toolCallNotFound', 'Tool call not found in this conversation.')
 // translate('errors.agentNotDecisionsObserver', 'Only an agent that observes with questions and rules can be tested on a conversation.')
 // translate('errors.reengageNoAgent', 'No agent is bound to the inbox of this conversation.')
 // translate('errors.returnNoResponder', 'No responder is bound to the inbox of this conversation.')
@@ -511,6 +512,37 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       response: errors(400, 401, 404),
     },
   )
+  // One tool call's kept whole result, apart from the conversation above so its refresh stays small.
+  .get(
+    "/conversations/:id/tool-results/:lineId",
+    async ({ tenantContext, params }) =>
+      getConversationToolResult(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+        requireDbId(params.lineId),
+      ),
+    {
+      requireAuth: true,
+      params: t.Object({
+        id: t.String({
+          description:
+            "Conversation primary key (BigInt serialized as a decimal string).",
+        }),
+        lineId: t.String({
+          description:
+            "The tool entry's `id` on the conversation's `trail[]` (its log line).",
+        }),
+      }),
+      detail: {
+        ...doc(
+          "Get a tool call's kept whole result",
+          "Returns the whole result the model received for one tool call of the conversation, when its agent keeps full turn detail (`settings.observability.fullDetailRetentionDays`) and it has not expired: `status` is `kept`, `gone` or `not_kept`, `text` the result, `cut` whether the kept text stopped at its 500,000-character ceiling.",
+        ),
+        tags: ["Conversations"],
+      },
+      response: errors(400, 401, 404),
+    },
+  )
   // Separate from the metadata above so the slow live thread fetch only blocks the messages area.
   .get(
     "/conversations/:id/messages",
@@ -795,18 +827,10 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
   )
   .get(
     "/metrics/kpis",
-    async ({ tenantContext, query, request }) => {
+    async ({ tenantContext, query }) => {
       const ctx = ctxOrThrow(tenantContext);
       const filter = parseDashboardFilter(query);
-      const kpis = await fromKeptDays(
-        ctx,
-        filter,
-        "kpis",
-        (f) => f.kpis as NonNullable<typeof f.kpis>,
-        () => getKpis(ctx, filter),
-        undefined,
-        request.signal,
-      );
+      const kpis = await getKpis(ctx, filter);
       return { instance: instanceIdentity, kpis };
     },
     {
@@ -815,7 +839,7 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       detail: {
         ...doc(
           "Dashboard KPIs",
-          `Returns the headline dashboard KPIs since an optional start time. ${KEPT_DAYS_NOTE}`,
+          `Returns the headline dashboard KPIs since an optional start time. ${METRICS_NOTE}`,
         ),
         tags: ["Dashboard"],
       },
@@ -846,18 +870,10 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
   )
   .get(
     "/metrics/costs",
-    async ({ tenantContext, query, request }) => {
+    async ({ tenantContext, query }) => {
       const ctx = ctxOrThrow(tenantContext);
       const filter = parseDashboardFilter(query);
-      const costs = await fromKeptDays(
-        ctx,
-        filter,
-        "costs",
-        (f) => f.costs as NonNullable<typeof f.costs>,
-        () => getDashboardCosts(ctx, filter),
-        undefined,
-        request.signal,
-      );
+      const costs = await getDashboardCosts(ctx, filter);
       return { instance: instanceIdentity, costs };
     },
     {
@@ -866,7 +882,7 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       detail: {
         ...doc(
           "Cost metrics",
-          `Returns the tenant's LLM cost from its own usage ledger since an optional start time: total, per local day, per model, the calls no price covered, and the Langfuse link when configured. ${KEPT_DAYS_NOTE}`,
+          `Returns the tenant's LLM cost from its own usage ledger since an optional start time: total, per local day, per model, the calls no price covered, and the Langfuse link when configured. ${METRICS_NOTE}`,
         ),
         tags: ["Dashboard"],
       },

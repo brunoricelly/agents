@@ -301,6 +301,15 @@ const OFF_MAIN_POOL = ["/api/v1/metrics", "/api/v1/instance-health"];
 // editor's preview), while its writes stay on the main pool with the rest of the CRUD.
 const OFF_MAIN_POOL_ROUTES: RegExp[] = [
   // Empty in an edition without such routes.
+  /^\/api\/v1\/dashboards\/query\/?$/,
+  /^\/api\/v1\/dashboards\/[^/]+\/panels\/[^/]+\/data\/?$/,
+  /^\/api\/d\/[^/]+\/[^/]+\/panels\/[^/]+\/data\/?$/,
+  // A theme's conversations on an occurrences panel: a read of the same metrics, console and viewer.
+  /^\/api\/v1\/dashboards\/[^/]+\/panels\/[^/]+\/themes\/[^/]+\/conversations\/?$/,
+  /^\/api\/d\/[^/]+\/[^/]+\/panels\/[^/]+\/themes\/[^/]+\/conversations\/?$/,
+  // A row's occurrence themes on a panel grouped by an attribute, console and viewer.
+  /^\/api\/v1\/dashboards\/[^/]+\/panels\/[^/]+\/row-themes\/?$/,
+  /^\/api\/d\/[^/]+\/[^/]+\/panels\/[^/]+\/row-themes\/?$/,
 ];
 
 export function authPoolFor(path: string): AuthPool {

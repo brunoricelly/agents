@@ -26,6 +26,7 @@ import {
   ranged,
 } from "@/modules/agents/settings-schema";
 import { exportAgent } from "@/modules/agents/transfer";
+import { CLIENT_APP_RANGES } from "@/modules/client-apps/ranges";
 import { listConversations } from "@/modules/conversations/service";
 import { NEXT_NUMBER_RANGE } from "@/modules/documents/numbering";
 import { APPROVAL_TTL_HOURS } from "@/modules/documents/templates";
@@ -99,6 +100,7 @@ import {
   resolveEffectivePrincipal,
   tenantSelectorField,
 } from "./tenant-target";
+import { publishCompactToolSchemas } from "./tool-listing";
 import {
   agentList,
   agentSettingsGet,
@@ -157,6 +159,11 @@ import {
   conversationStatus,
 } from "./write-conversations";
 import {
+  registerDashboardReadTools,
+  registerDashboardSchemaTool,
+  registerDashboardWriteTools,
+} from "./write-dashboards";
+import {
   type DocumentTemplateWriteArgs,
   documentTemplateCreate,
   documentTemplateDelete,
@@ -169,6 +176,7 @@ import {
   instanceAlertChannelList,
   instanceAlertChannelTest,
   instanceAlertChannelUpdate,
+  instanceDatabaseGet,
   instanceHealthGet,
   instanceThresholdSet,
 } from "./write-instance-health";
@@ -206,6 +214,8 @@ import {
   CADENCE_MINUTES_RANGE,
   CONCENTRATION_SHARE_RANGE,
   CONSOLIDATION_MINUTES_RANGE,
+  CRITICAL_SUBJECT_MAX,
+  CRITICAL_SUBJECTS_MAX,
   FIELDS_MAX,
   FLAG_HOLD_MINUTES_RANGE,
   INBOXES_MAX,
@@ -227,6 +237,12 @@ import {
   PRICE_OVERRIDES_MAX,
 } from "@/modules/pricing/overrides";
 import { FIXED_LIMIT_RANGE } from "@/modules/proactive-breaker/settings";
+import {
+  clientAppDelete,
+  clientAppKeyRevoke,
+  clientAppList,
+  clientAppUpdate,
+} from "./write-client-apps";
 import {
   knowledgeApprove,
   knowledgeCreate,
@@ -489,6 +505,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         "workspace.",
     },
   );
+  publishCompactToolSchemas(server);
 
   server.registerTool(
     "whoami",
@@ -1160,7 +1177,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "alert_stage_list",
       {
         description:
-          "List the execution-flow stage and level vocabularies an alert channel can filter on.",
+          "List the stage, level and event vocabularies an alert channel filters on.",
         inputSchema: {},
       },
       async (_args, eff) => writeContent(await alertStageList(eff)),
@@ -1374,6 +1391,19 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "client_app_list",
+      {
+        description:
+          "List an agent's embedding apps (client channel SDK): publicId (the JWT aud), origins, anonymous flag, valid key ids. Never a key.",
+        inputSchema: { agent_id: z.string() },
+      },
+      async (args: { agent_id: string }, eff) =>
+        writeContent(await clientAppList(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "audit_list",
       {
         description:
@@ -1525,7 +1555,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "metrics_get",
       {
         description:
-          "Get the dashboard KPIs (conversation involvement/resolution/automation rates) plus consolidated LLM usage (tokens/calls by agent/inbox/model/source) and conversation counts by status. Optional since (ISO), source and audience. A long cold period may be refused as too slow; calling again resumes.",
+          "Get the dashboard KPIs (conversation involvement/resolution/automation rates) plus consolidated LLM usage (tokens/calls by agent/inbox/model/source) and conversation counts by status. Optional since (ISO), source and audience. A long period may be refused as too slow; a shorter period answers sooner.",
         inputSchema: {
           since: z.string().optional(),
           source: z.enum(["inbox", "playground", "client"]).optional(),
@@ -1558,6 +1588,12 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       ) => writeContent(await metricsTimeseries(eff, args)),
     );
 
+    registerDashboardReadTools(
+      server,
+      principal,
+      registerTenantTool,
+      writeContent,
+    );
     registerTenantTool(
       server,
       principal,
@@ -1693,6 +1729,12 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       },
       async (_args, eff) => writeContent(await documentTemplateSchema(eff)),
     );
+    registerDashboardSchemaTool(
+      server,
+      principal,
+      registerTenantTool,
+      writeContent,
+    );
   }
 
   if (hasScope(principal, "mcp:write")) {
@@ -1781,6 +1823,12 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       ) => writeContent(await credentialCreate(eff, args)),
     );
 
+    registerDashboardWriteTools(
+      server,
+      principal,
+      registerTenantTool,
+      writeContent,
+    );
     // ── agent-builder writes (mcp:write; dry-run by default + audit) ──
 
     registerTenantTool(
@@ -2674,13 +2722,15 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "alert_channel_create",
       {
         description:
-          "Create a flow-log alert channel (discord or generic webhook). url_ref is a vault entry NAME holding the FULL token-bearing destination URL (resolved server-side; never passed raw). secret_ref optionally holds an HMAC signing secret (vault NAME). min_level is info/warn/error; stages restrict which flow stages alert; exclude_agent_ids never alert here (still logged). Previews and creates NOTHING unless dry_run is false.",
+          "Create a flow-log alert channel (discord or generic webhook). Destination: url (the full token-bearing URL, write-only: never returned or audited, shown masked) or url_ref (a vault entry NAME holding it), exactly one. secret_ref optionally holds an HMAC signing secret (vault NAME). min_level is info/warn/error; stages restrict which flow stages alert; exclude_agent_ids never alert here (still logged). Previews and creates NOTHING unless dry_run is false.",
         inputSchema: {
           name: z.string(),
           type: z.enum(["discord", "webhook"]),
-          url_ref: z.string(),
+          url: z.string().optional(),
+          url_ref: z.string().optional(),
           min_level: z.enum(["info", "warn", "error"]).optional(),
           stages: z.array(z.string()).optional(),
+          exclude_events: z.array(z.string()).max(100).optional(),
           exclude_agent_ids: z.array(z.string()).max(200).optional(),
           secret_ref: z.string().nullable().optional(),
           enabled: z.boolean().optional(),
@@ -2691,9 +2741,11 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         args: {
           name: string;
           type: "discord" | "webhook";
-          url_ref: string;
+          url?: string;
+          url_ref?: string;
           min_level?: "info" | "warn" | "error";
           stages?: string[];
+          exclude_events?: string[];
           exclude_agent_ids?: string[];
           secret_ref?: string | null;
           enabled?: boolean;
@@ -2709,14 +2761,16 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "alert_channel_update",
       {
         description:
-          "Update a flow-log alert channel. url_ref rotates the token-bearing URL (vault NAME; never raw, never in the diff). secret_ref is a vault NAME (null clears it). Previews and applies NOTHING unless dry_run is false.",
+          "Update a flow-log alert channel. url (write-only, shown masked) or url_ref (vault NAME), not both, rotates the destination. secret_ref is a vault NAME (null clears it). Previews and applies NOTHING unless dry_run is false.",
         inputSchema: {
           channel_id: z.string(),
           name: z.string().optional(),
           type: z.enum(["discord", "webhook"]).optional(),
+          url: z.string().optional(),
           url_ref: z.string().optional(),
           min_level: z.enum(["info", "warn", "error"]).optional(),
           stages: z.array(z.string()).optional(),
+          exclude_events: z.array(z.string()).max(100).optional(),
           exclude_agent_ids: z.array(z.string()).max(200).optional(),
           secret_ref: z.string().nullable().optional(),
           enabled: z.boolean().optional(),
@@ -2728,9 +2782,11 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           channel_id: string;
           name?: string;
           type?: "discord" | "webhook";
+          url?: string;
           url_ref?: string;
           min_level?: "info" | "warn" | "error";
           stages?: string[];
+          exclude_events?: string[];
           exclude_agent_ids?: string[];
           secret_ref?: string | null;
           enabled?: boolean;
@@ -3531,6 +3587,10 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           newWithinMinutes: ranged(NEW_WITHIN_MINUTES_RANGE).optional(),
           model: occurrenceModelSchema.nullable().optional(),
           businessContext: z.string().max(BUSINESS_CONTEXT_MAX).optional(),
+          criticalSubjects: z
+            .array(z.string().max(CRITICAL_SUBJECT_MAX))
+            .max(CRITICAL_SUBJECTS_MAX)
+            .optional(),
           recoverMedia: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
@@ -3554,6 +3614,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           newWithinMinutes?: number;
           model?: OccurrenceModel | null;
           businessContext?: string;
+          criticalSubjects?: string[];
           recoverMedia?: boolean;
           dry_run?: boolean;
         },
@@ -3659,6 +3720,88 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       },
       async (args: { api_key_id: string; dry_run?: boolean }, eff) =>
         writeContent(await apiKeyRevoke(eff, args)),
+    );
+
+    // ── client apps (creating one and rotating its key mint a secret, so both stay in the console) ──
+
+    registerTenantTool(
+      server,
+      principal,
+      "client_app_update",
+      {
+        description:
+          "Rename a client app, replace its origins (exact https; http only on localhost), set anonymous sessions, their limits and expiry (days idle), the Turnstile check and its site key, or the monthly spend ceiling (USD, null for none). Acts ONLY when dry_run is false.",
+        inputSchema: {
+          client_app_id: z.string(),
+          name: z.string().optional(),
+          allowed_origins: z.array(z.string()).optional(),
+          anonymous_enabled: z.boolean().optional(),
+          anon_sessions_per_hour: ranged(
+            CLIENT_APP_RANGES.anonSessionsPerHour,
+          ).optional(),
+          anon_messages_per_min: ranged(
+            CLIENT_APP_RANGES.anonMessagesPerMin,
+          ).optional(),
+          anon_expiry_days: ranged(CLIENT_APP_RANGES.anonExpiryDays).optional(),
+          monthly_ceiling_usd: ranged(CLIENT_APP_RANGES.monthlyCeilingUsd)
+            .nullable()
+            .optional(),
+          turnstile_enabled: z.boolean().optional(),
+          turnstile_site_key: z.string().nullable().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: {
+          client_app_id: string;
+          name?: string;
+          allowed_origins?: string[];
+          anonymous_enabled?: boolean;
+          anon_sessions_per_hour?: number;
+          anon_messages_per_min?: number;
+          anon_expiry_days?: number;
+          monthly_ceiling_usd?: number | null;
+          turnstile_enabled?: boolean;
+          turnstile_site_key?: string | null;
+          dry_run?: boolean;
+        },
+        eff,
+      ) => writeContent(await clientAppUpdate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "client_app_delete",
+      {
+        description:
+          "Delete a client app and its keys; its tokens stop verifying. Acts ONLY when dry_run is false.",
+        inputSchema: {
+          client_app_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: { client_app_id: string; dry_run?: boolean }, eff) =>
+        writeContent(await clientAppDelete(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "client_app_key_revoke",
+      {
+        description:
+          "Revoke a client app key (kid) now. Minting keys stays in the console. Acts ONLY when dry_run is false.",
+        inputSchema: {
+          client_app_id: z.string(),
+          kid: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: { client_app_id: string; kid: string; dry_run?: boolean },
+        eff,
+      ) => writeContent(await clientAppKeyRevoke(eff, args)),
     );
 
     // ── conversation control (mcp:write; EXTERNAL effect — sends real messages / changes state) ──
@@ -3975,10 +4118,26 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     );
 
     server.registerTool(
+      "instance_database_get",
+      {
+        description:
+          "Read the instance's database figures, the same as the console's Admin → Database screen: the two statement signals (statement_timeouts_per_min, statement_mean_budget_pct) with value, threshold and state (ok, firing, stale, muted, no_data); `driftFloor`, the statements statement_mean_budget_pct did not count over the last hour for having fewer than `minCalls` calls though their mean share is larger than its value (each with calls, mean and share), so the value is not read as covering them; pg_stat_statements deltas over a window (top statements by total and by mean time, with calls, rows, the mean as a share of DB_TX_TIMEOUT_MS and a mean-time series; or, when the extension is missing, how to enable it), the statements that hit their statement_timeout with the work that ran them, the tenant scope and budget, and the EXPLAIN plan captured under that scope, the size of the database's tables and their growth, per table size, growth, tuples, dead-row ratio, whether autovacuum is overdue and vacuum times, never-scanned indexes, and the tables read most by sequential scan. Statement texts come normalized ($N for values). Read-only: nothing here runs SQL you pass. SUPER_ADMIN only.",
+        inputSchema: {
+          window: z
+            .enum(["1h", "24h", "7d"])
+            .optional()
+            .describe("The window the statement figures cover. Default 1h."),
+        },
+      },
+      async (args: { window?: "1h" | "24h" | "7d" }) =>
+        writeContent(await instanceDatabaseGet(principal, args)),
+    );
+
+    server.registerTool(
       "instance_alert_channel_list",
       {
         description:
-          "List the instance's alert channels (not a tenant's): url masked, secret never shown; a channel with urlMasked null is waiting for its URL in the console. SUPER_ADMIN only.",
+          "List the instance's alert channels (not a tenant's): url masked, secret never shown; a channel with urlMasked null has no URL yet (set it with instance_alert_channel_update or in the console). SUPER_ADMIN only.",
         inputSchema: {},
       },
       async () => writeContent(await instanceAlertChannelList(principal)),
@@ -3988,19 +4147,14 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "instance_alert_channel_create",
       {
         description:
-          "Create an instance alert channel (Discord or webhook) WITHOUT its URL or signing secret, which never pass through MCP: it is created disabled, and the answer's fillAt is a console link where the operator sets the URL, the optional secret, and enables it. Hand that link to the user. Previews and creates NOTHING unless dry_run is false. SUPER_ADMIN only.",
+          "Create an instance alert channel (Discord or webhook). url (destination) and secret (optional HMAC signing secret) are write-only: never returned or audited, the URL shown masked. With url it is created enabled unless enabled is false; without, disabled, and fillAt is a console link to set the URL. Previews and creates NOTHING unless dry_run is false. SUPER_ADMIN only.",
         inputSchema: {
           name: z.string(),
           type: z.enum(["discord", "webhook"]),
           signals: z.array(z.string()).optional(),
-          // Declared only to be refused: an undeclared argument would be dropped silently and the
-          // channel created as if the URL had been taken. No `secret` here: no tool declares a
-          // secret argument outside docs/mcp.md's exceptions, and the description already says
-          // it is set in the console.
-          url: z
-            .unknown()
-            .optional()
-            .describe("Not accepted: the URL is set in the console (fillAt)."),
+          url: z.string().optional(),
+          secret: z.string().optional(),
+          enabled: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
       },
@@ -4008,7 +4162,9 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         name: string;
         type: "discord" | "webhook";
         signals?: string[];
-        url?: unknown;
+        url?: string;
+        secret?: string;
+        enabled?: boolean;
         dry_run?: boolean;
       }) => writeContent(await instanceAlertChannelCreate(principal, args)),
     );
@@ -4017,11 +4173,13 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "instance_alert_channel_update",
       {
         description:
-          "Rename, enable/disable, or change the signal allowlist (empty = all signals) of an instance alert channel. Previews and applies NOTHING unless dry_run is false. SUPER_ADMIN only.",
+          "Rename, enable/disable, change the signal allowlist (empty = all signals), or set url and secret (null clears it; both write-only, shown masked) of an instance alert channel. Previews and applies NOTHING unless dry_run is false. SUPER_ADMIN only.",
         inputSchema: {
           id: z.string(),
           name: z.string().optional(),
           signals: z.array(z.string()).optional(),
+          url: z.string().optional(),
+          secret: z.string().nullable().optional(),
           enabled: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
@@ -4030,6 +4188,8 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         id: string;
         name?: string;
         signals?: string[];
+        url?: string;
+        secret?: string | null;
         enabled?: boolean;
         dry_run?: boolean;
       }) => writeContent(await instanceAlertChannelUpdate(principal, args)),

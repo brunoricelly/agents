@@ -134,6 +134,7 @@ const PASSKEY_CREDENTIAL_ROUTES = new Set([
 // domain admits, so both spend this budget (docs/dashboards.md, "Viewer access").
 const CREDENTIAL_PATTERNS: RegExp[] = [
   // Empty in an edition without such routes.
+  /^POST \/api\/d\/[^/]+\/[^/]+\/(code|verify)$/,
 ];
 
 export const isCredentialRequest = (request: Request): boolean => {

@@ -4,6 +4,7 @@ import { staticPlugin } from "@elysiajs/static";
 import Elysia, { NotFoundError, ValidationError } from "elysia";
 import { helmet } from "elysia-helmet";
 import api from "@/api";
+import { frameEmbeddableDocument } from "@/api/features/dashboard-viewer/embed-document";
 import { refusedForSession } from "@/api/lib/auth";
 import { cspDirectives } from "@/api/lib/csp";
 import { getLocaleFromHeader, translateWithLocale } from "@/api/lib/i18n";
@@ -32,6 +33,7 @@ import {
   staticRateLimitMiddleware,
   webhookAuthFailureLimitMiddleware,
 } from "@/api/middlewares/rateLimit";
+import { sdkCors } from "@/api/v1/sdk.controller";
 import config from "@/config";
 import { AppError } from "@/lib/errors";
 import {
@@ -62,6 +64,32 @@ const spaCatchAll =
     ? indexHandler
     : developmentIndexHandler(indexHandler);
 
+// The catch-all called from a route of its own: in production it is the document handler, and in
+// development that route is never reached (Bun's native routes answer the document first).
+const documentHandler = spaCatchAll as unknown as (ctx: {
+  path: string;
+  set: { status?: number | string; headers: Record<string, string | number> };
+}) => unknown;
+
+// A dashboard's public address is the one document another app may frame: by the origins of its
+// embed links, and nobody else (docs/dashboards.md, "Embed links"). Production only: in development
+// Elysia would export these routes into Bun's routes table ahead of the native `/*`, and a hooked
+// handler serializes the HTMLBundle as `{}` (the note on devSpaRoutes below); the development
+// document carries no helmet headers to rewrite anyway.
+export function embeddableDocumentsFor(env: string) {
+  return env === "production"
+    ? new Elysia({ name: "embeddable-documents" })
+        .get("/d/:tenant/:slug", async (ctx) => {
+          await frameEmbeddableDocument(ctx);
+          return documentHandler(ctx);
+        })
+        .get("/d/:tenant/:slug/tv", async (ctx) => {
+          await frameEmbeddableDocument(ctx);
+          return documentHandler(ctx);
+        })
+    : new Elysia({ name: "embeddable-documents" });
+}
+const embeddableDocuments = embeddableDocumentsFor(config.env);
 // Since Elysia 1.4.30 an HTMLBundle reaches Bun's native router only on a route with no hook
 // (createNativeStaticHandler checks the pipeline before isHTMLBundle), and every route here inherits
 // helmet and the locale hooks, so `.get("/*", indexHandler)` in dev answers "{}" for every SPA
@@ -103,6 +131,13 @@ export async function buildApp({
     // before Elysia's fetch handler runs; the bare /api entry covers requests without a trailing
     // slash. Root cause and the smoke test to re-run on an Elysia upgrade: docs/routing.md.
     serve: {
+      // Bun closes a connection idle for 10 s by default. A metrics read sends nothing until it
+      // answers, inside METRICS_TIMEOUT_MS, so the idle limit sits past that budget: the read's own
+      // answer, or its 503, always reaches the caller. Bun caps it at 255 s.
+      idleTimeout: Math.min(
+        255,
+        Math.ceil(config.metrics.timeoutMs / 1000) + 10,
+      ),
       routes: {
         "/api": false,
         "/api/*": false,
@@ -265,6 +300,7 @@ export async function buildApp({
     .get("/.well-known/oauth-protected-resource/*", () =>
       protectedResourceMetadata(),
     )
+    .use(embeddableDocuments)
     .get("/*", spaCatchAll);
 
   app.use(
@@ -274,6 +310,8 @@ export async function buildApp({
         : { origin: parseOrigins(config.corsOrigin) },
     ),
   );
+  // The SDK turn's own CORS, after the instance-wide plugin so it replaces what that wrote (see sdkCors).
+  app.onRequest(sdkCors);
 
   return app;
 }

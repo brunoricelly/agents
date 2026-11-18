@@ -5,7 +5,11 @@ import basePrisma from "@/api/lib/prisma";
 import { AppError, NotFoundError } from "@/lib/errors";
 import { parseInput } from "@/lib/parse-input";
 import { assertSafeOutboundUrl } from "@/lib/ssrf";
-import { asSuperAdminOn, type TenantContext } from "@/lib/tenancy";
+import {
+  asSuperAdminOn,
+  type TenantContext,
+  type TxBudget,
+} from "@/lib/tenancy";
 import { redactEndpoint } from "@/modules/audit/projection";
 import { auditMutationOn, projectionMoved } from "@/modules/audit/service";
 import {
@@ -218,14 +222,22 @@ export type InstanceAlertChannelCreate = z.infer<
   typeof instanceAlertChannelCreateSchema
 >;
 
+// The checks a create makes before the network one, shared with the MCP preview.
+export function checkInstanceAlertChannelCreate(
+  input: InstanceAlertChannelCreate,
+): InstanceAlertChannelCreate {
+  const parsed = parseInput(instanceAlertChannelCreateSchema, input);
+  return { ...parsed, signals: assertSignals(parsed.signals ?? []) };
+}
+
 export async function createInstanceAlertChannel(
   ctx: TenantContext,
   input: InstanceAlertChannelCreate,
   base: PrismaClient = basePrisma,
 ): Promise<InstanceAlertChannelDto> {
-  const parsed = parseInput(instanceAlertChannelCreateSchema, input);
+  const parsed = checkInstanceAlertChannelCreate(input);
   await assertSafeOutboundUrl(parsed.url);
-  const signals = assertSignals(parsed.signals ?? []);
+  const signals = parsed.signals ?? [];
   const row = await asSuperAdminOn(base, async (db) => {
     const created = await db.instanceAlertChannel.create({
       data: {
@@ -268,9 +280,9 @@ export function checkInstanceAlertChannelPending(
   return { ...parsed, signals: assertSignals(parsed.signals ?? []) };
 }
 
-// A channel with no URL yet, disabled, for a caller that must not carry the URL or the signing
-// secret (an MCP argument travels through the model's transcript): the operator fills both in the
-// console from the link the tool hands back, the vault's fill pattern.
+// A channel with no URL yet, disabled, for a caller that does not hold the URL: the operator fills
+// it and the optional signing secret in the console from the link the tool hands back, the vault's
+// fill pattern.
 export async function createPendingInstanceAlertChannel(
   ctx: TenantContext,
   input: InstanceAlertChannelPending,
@@ -519,9 +531,12 @@ export interface InstanceThresholdDto {
 
 export async function listInstanceThresholds(
   base: PrismaClient = basePrisma,
+  budget?: TxBudget,
 ): Promise<InstanceThresholdDto[]> {
-  const rows = await asSuperAdminOn(base, (db) =>
-    db.instanceAlertThreshold.findMany(),
+  const rows = await asSuperAdminOn(
+    base,
+    (db) => db.instanceAlertThreshold.findMany(),
+    budget,
   );
   const byKey = new Map(rows.map((r) => [r.signal, r]));
   return SIGNALS.map((s) => {

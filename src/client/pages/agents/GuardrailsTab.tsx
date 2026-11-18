@@ -1,13 +1,15 @@
 import {
+  FileSearch,
   MessageCircle,
   Send,
   ShieldCheck,
   TriangleAlert,
   Webhook,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  Button,
   CredentialPicker,
   FormField,
   Input,
@@ -17,11 +19,13 @@ import {
   SwitchField,
   Textarea,
 } from "@/client/components";
+import { api } from "@/client/lib/api";
 import { credentialCompat } from "@/client/lib/credentialCompat";
 import { providerLabel } from "@/client/lib/providerLabels";
 import { MODEL_PROVIDERS } from "@/graph/model-config";
 import { PROVIDER_DEFAULT_MODEL } from "@/graph/model-defaults";
 import { inRange } from "@/lib/number-range";
+import { DEFAULT_MAX_TOOL_CALLS } from "@/modules/agents/limits";
 import { GUARDRAIL_RANGES } from "@/modules/agents/number-ranges";
 import {
   CUSTOM_POLICY_MAX,
@@ -41,12 +45,28 @@ import type {
   GuardrailsConfig,
   GuardrailThresholdKey,
 } from "@/modules/guardrails/settings";
-import { readCompetitors } from "@/modules/guardrails/settings";
+import {
+  GROUNDING_ACTIONS,
+  type GroundingAction,
+  MAX_REFERENCE_KNOWLEDGE_BASES,
+  MAX_SOURCE_TOOLS,
+  readCompetitors,
+} from "@/modules/guardrails/settings";
 import { FieldSize } from "./CallFloor";
 import { ExternalCheckContract } from "./ExternalCheckContract";
+import { ManagedKnowledgeBaseCards } from "./KnowledgeBaseCards";
+import {
+  ModelOverrideFields,
+  type ModelOverrideForm,
+} from "./ModelOverrideFields";
+import {
+  type AgentModelSource,
+  overrideBaseUrlInvalid,
+  overrideBaseUrlUnsupported,
+} from "./modelOverrideForm";
 import { Section, SectionNav } from "./SectionNav";
 import { TabActionBar } from "./TabActionBar";
-import type { GuardrailsRefusals } from "./types";
+import type { GuardrailsRefusals, ToolCatalog } from "./types";
 
 // Agent editor "Guardrails" tab: input/output moderation (agent.settings.guardrails). Own Save +
 // dirty tracking (its own SECTION_KEY). A dedicated LLM screens the customer message (input) and/or
@@ -54,6 +74,8 @@ import type { GuardrailsRefusals } from "./types";
 // IS the config shape (GuardrailsConfig) — no separate form model needed.
 
 interface GuardrailsTabProps {
+  // The saved agent's id, to offer its tools as factual-grounding sources; empty for an unsaved one.
+  agentId: string;
   guardrails: GuardrailsConfig;
   setGuardrails: React.Dispatch<React.SetStateAction<GuardrailsConfig>>;
   // The refused input this tab draws, if the standing refusal is about one of them. Read in
@@ -63,6 +85,17 @@ interface GuardrailsTabProps {
   saving: boolean;
   onSave: () => void;
   onDiscard: () => void;
+  // The endpoints the guardrails chat model's credential and the grounding reviewer's credential
+  // carry, which outrank the typed fields; null when they carry none.
+  guardrailsCredBaseUrl?: string | null;
+  groundingCredBaseUrl?: string | null;
+  // The tenant's knowledge bases, offered as the reviewer's reference bases (undefined while they
+  // load), and how to reload them after one is created or edited from its card.
+  knowledgeBases?: ToolCatalog["knowledgeBases"];
+  onCatalogChange?: () => void | Promise<void>;
+  // The agent's tool calls per turn as the form holds them (Behavior tab, `limits.maxToolCalls`):
+  // the ceiling of the factual-grounding rewrite's cap, which spends calls from the same budget.
+  maxToolCalls?: number;
 }
 
 // Product names, the same in every language (as on the Classifier card, DecisionsFields).
@@ -110,7 +143,52 @@ function ThresholdInput({
   );
 }
 
+// The agent's tool names, as a playground turn would have them, for the source picker. Best-effort:
+// a failed load leaves the list empty and the names already saved still show.
+function useAgentToolNames(agentId: string, wanted: boolean): string[] {
+  const [names, setNames] = useState<string[]>([]);
+  useEffect(() => {
+    if (!wanted || !/^\d+$/.test(agentId)) return;
+    let live = true;
+    api.api.v1
+      .agents({ id: agentId })
+      .playground.tools.get()
+      .then(({ data }) => {
+        // NOTE: the conversation natives (labels, notes, hand-over) act on the conversation and
+        // return no facts, so they are not offered as sources.
+        if (live && data)
+          setNames(
+            data.tools
+              .filter((tl) => tl.category !== "native")
+              .map((tl) => tl.name),
+          );
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [agentId, wanted]);
+  return names;
+}
+
+// The shared fields' blank strings back to the stored block's nulls.
+function groundingFromForm(
+  o: ModelOverrideForm,
+): Pick<
+  GuardrailsConfig["factualGrounding"],
+  "provider" | "model" | "credentialRef" | "baseURL"
+> {
+  return {
+    provider: (o.provider ||
+      null) as GuardrailsConfig["factualGrounding"]["provider"],
+    model: o.model,
+    credentialRef: o.credentialRef || null,
+    baseURL: o.baseURL || null,
+  };
+}
+
 export function GuardrailsTab({
+  agentId,
   guardrails: g,
   setGuardrails: setG,
   refusals,
@@ -118,8 +196,19 @@ export function GuardrailsTab({
   saving,
   onSave,
   onDiscard,
+  guardrailsCredBaseUrl = null,
+  groundingCredBaseUrl = null,
+  knowledgeBases,
+  onCatalogChange = () => {},
+  maxToolCalls = DEFAULT_MAX_TOOL_CALLS,
 }: GuardrailsTabProps) {
   const { t } = useTranslation();
+  // The rewrite's cap stops at the agent's turn limit, as the write boundary does
+  // (assertSettingsReviseToolCalls); the schema's own range is the outer fence.
+  const reviseCallsRange = {
+    ...GUARDRAIL_RANGES.reviseMaxToolCalls,
+    max: Math.min(GUARDRAIL_RANGES.reviseMaxToolCalls.max, maxToolCalls),
+  };
 
   const sections = [
     {
@@ -143,11 +232,120 @@ export function GuardrailsTab({
       label: t("editor.guardrails.navPolicy", "Policy"),
     },
     {
+      id: "gr-grounding",
+      icon: FileSearch,
+      label: t("editor.guardrails.navGrounding", "Factual grounding"),
+    },
+    {
       id: "gr-external",
       icon: Webhook,
       label: t("editor.guardrails.navExternal", "External check"),
     },
   ];
+  const fg = g.factualGrounding;
+  const setGrounding = (patch: Partial<GuardrailsConfig["factualGrounding"]>) =>
+    setG((s) => ({
+      ...s,
+      factualGrounding: { ...s.factualGrounding, ...patch },
+    }));
+  const toolNames = useAgentToolNames(agentId, g.enabled && fg.enabled);
+  // The reviewer's model, an override of the guardrails chat model drawn by the shared fields. The
+  // stored block spells "unset" as null; the fields spell it as a blank string.
+  const groundingOverride: ModelOverrideForm = {
+    provider: fg.provider ?? "",
+    model: fg.model,
+    credentialRef: fg.credentialRef ?? "",
+    baseURL: fg.baseURL ?? "",
+  };
+  const guardrailsModel: AgentModelSource = {
+    provider: g.provider,
+    credentialRef: g.credentialRef ?? "",
+    baseURL: guardrailsCredBaseUrl ?? g.baseURL ?? "",
+  };
+  const groundingShown = g.enabled && fg.enabled;
+  const groundingBlocksSave =
+    overrideBaseUrlInvalid(
+      groundingOverride,
+      guardrailsModel,
+      groundingCredBaseUrl,
+      groundingShown,
+    ) ||
+    overrideBaseUrlUnsupported(
+      groundingOverride,
+      guardrailsModel,
+      groundingCredBaseUrl,
+      groundingShown,
+    );
+  // Every name the picker draws: the agent's tools, then any saved name the agent no longer offers.
+  const sourceChoices = [
+    ...toolNames,
+    ...fg.sourceTools.filter((n) => !toolNames.includes(n)),
+  ];
+  const [extraSource, setExtraSource] = useState("");
+  // The window as typed while it is not a whole number in range; the form keeps its last valid value.
+  const [groundingContextDraft, setGroundingContextDraft] = useState<
+    string | null
+  >(null);
+  // The rewrite's cap as typed, kept the same way as the window above.
+  const [groundingReviseCallsDraft, setGroundingReviseCallsDraft] = useState<
+    string | null
+  >(null);
+  // At the schema's limit a new source is refused here, so the save never fails on it; taking one out
+  // always works.
+  const sourcesFull = fg.sourceTools.length >= MAX_SOURCE_TOOLS;
+  const toggleSource = (name: string, on: boolean) => {
+    if (on && sourcesFull && !fg.sourceTools.includes(name)) return;
+    setGrounding({
+      sourceTools: on
+        ? [...fg.sourceTools.filter((n) => n !== name), name]
+        : fg.sourceTools.filter((n) => n !== name),
+    });
+  };
+  const addExtraSource = () => {
+    const name = extraSource.trim();
+    if (!name || sourcesFull) return;
+    toggleSource(name, true);
+    setExtraSource("");
+  };
+  // A picked base deleted since has no card to take it out with, so any pick drops it, and a line
+  // below the cards offers to drop it on its own. Asked only once the tenant's bases have loaded.
+  const knownBases = knowledgeBases
+    ? new Set(knowledgeBases.map((b) => b.id))
+    : null;
+  const liveReference = knownBases
+    ? fg.referenceKnowledgeBaseIds.filter((id) => knownBases.has(id))
+    : fg.referenceKnowledgeBaseIds;
+  const staleReference =
+    fg.referenceKnowledgeBaseIds.length - liveReference.length;
+  const referenceIds = new Set(liveReference);
+  const toggleReference = (id: string) => {
+    if (referenceIds.has(id))
+      setGrounding({
+        referenceKnowledgeBaseIds: liveReference.filter((k) => k !== id),
+      });
+    else if (liveReference.length < MAX_REFERENCE_KNOWLEDGE_BASES)
+      setGrounding({ referenceKnowledgeBaseIds: [...liveReference, id] });
+  };
+  const groundingActionLabel = (a: GroundingAction) =>
+    a === "observe"
+      ? t(
+          "editor.guardrails.groundingActionObserve",
+          "Only record it (the reply goes out as written)",
+        )
+      : a === "revise"
+        ? t(
+            "editor.guardrails.groundingActionRevise",
+            "Ask the agent to correct the reply, consulting the sources if needed",
+          )
+        : a === "template"
+          ? t(
+              "editor.guardrails.groundingActionTemplate",
+              "Reply with the Output template message",
+            )
+          : t(
+              "editor.guardrails.groundingActionHandoff",
+              "Hand the conversation to the team",
+            );
   const setExternal = (patch: Partial<GuardrailsConfig["external"]>) =>
     setG((s) => ({ ...s, external: { ...s.external, ...patch } }));
 
@@ -876,6 +1074,316 @@ export function GuardrailsTab({
                 )}
               </Section>
               <Section
+                id="gr-grounding"
+                icon={FileSearch}
+                title={t("editor.guardrails.grounding", "Factual grounding")}
+                description={t(
+                  "editor.guardrails.groundingDesc",
+                  "Before a reply is sent, a reviewer model compares it with what the source tools returned, in that turn and in the earlier turns of the conversation it reads, and lists the claims they do not support. It reviews every reply: when no source was consulted, any fact the sources would cover counts as unsupported.",
+                )}
+              >
+                <SwitchField
+                  checked={fg.enabled}
+                  onCheckedChange={(v) => setGrounding({ enabled: v })}
+                  label={t(
+                    "editor.guardrails.groundingEnabled",
+                    "Check the reply against the tool results",
+                  )}
+                />
+                {fg.enabled && (
+                  <>
+                    <FormField
+                      label={t(
+                        "editor.guardrails.groundingSources",
+                        "Source tools",
+                      )}
+                      description={t(
+                        "editor.guardrails.groundingSourcesHint",
+                        "The tools whose results count as sources, such as a catalog or the knowledge search. With no source tool and no reference base, the check does not run.",
+                      )}
+                      group
+                    >
+                      <div
+                        className="flex flex-col gap-1"
+                        data-testid="gr-grounding-sources"
+                      >
+                        {sourceChoices.map((name) => (
+                          <SwitchField
+                            key={name}
+                            checked={fg.sourceTools.includes(name)}
+                            disabled={
+                              sourcesFull && !fg.sourceTools.includes(name)
+                            }
+                            onCheckedChange={(v) => toggleSource(name, v)}
+                            label={name}
+                          />
+                        ))}
+                        <div className="flex gap-2">
+                          <Input
+                            value={extraSource}
+                            onChange={(e) => setExtraSource(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addExtraSource();
+                              }
+                            }}
+                            placeholder={t(
+                              "editor.guardrails.groundingSourceAdd",
+                              "Another tool, by name",
+                            )}
+                            aria-label={t(
+                              "editor.guardrails.groundingSourceAdd",
+                              "Another tool, by name",
+                            )}
+                            data-testid="gr-grounding-source-input"
+                          />
+                          <Button
+                            variant="secondary"
+                            onClick={addExtraSource}
+                            disabled={!extraSource.trim()}
+                          >
+                            {t("common.add", "Add")}
+                          </Button>
+                        </div>
+                      </div>
+                    </FormField>
+                    <FormField
+                      label={t(
+                        "editor.guardrails.groundingReference",
+                        "Reference knowledge bases",
+                      )}
+                      description={t(
+                        "editor.guardrails.groundingReferenceHint",
+                        "The reviewer reads every indexed document of these bases on every reply, searched or not, so a house rule written there grounds the reply. They go whole on each review.",
+                      )}
+                      group
+                    >
+                      <div data-testid="gr-grounding-reference">
+                        {!knowledgeBases?.length ? (
+                          <p className="text-text-muted text-xs">
+                            {t(
+                              "editor.knowledge.noBases",
+                              "No knowledge bases yet. Create some in Components.",
+                            )}
+                          </p>
+                        ) : (
+                          <ManagedKnowledgeBaseCards
+                            bases={knowledgeBases}
+                            selected={referenceIds}
+                            onToggle={toggleReference}
+                            onChanged={onCatalogChange}
+                          />
+                        )}
+                        {staleReference > 0 && (
+                          <p className="text-warning mt-2 flex items-center gap-2 text-xs">
+                            {t(
+                              "editor.guardrails.groundingReferenceStale",
+                              "{{count}} picked bases no longer exist and are not read.",
+                              { count: staleReference },
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGrounding({
+                                  referenceKnowledgeBaseIds: liveReference,
+                                })
+                              }
+                              className="text-accent hover:underline"
+                            >
+                              {t("common.remove", "Remove")}
+                            </button>
+                          </p>
+                        )}
+                      </div>
+                    </FormField>
+                    <FormField
+                      label={t(
+                        "editor.guardrails.groundingAction",
+                        "On unsupported claims",
+                      )}
+                      description={
+                        fg.action === "revise"
+                          ? t(
+                              "editor.guardrails.groundingActionReviseHint",
+                              "The agent writes the reply once more, told which claims the sources do not support, and the new reply is sent. One extra generation per flagged turn, plus any source calls.",
+                            )
+                          : fg.action === "observe"
+                            ? t(
+                                "editor.guardrails.groundingActionObserveHint",
+                                "The verdict, the claims and the evidence go to the Logs page. Use it to measure before letting the check act.",
+                              )
+                            : t(
+                                "editor.guardrails.groundingActionReplaceHint",
+                                "Uses the messages set in Output. A false positive replaces a correct answer, so measure with “only record it” first.",
+                              )
+                      }
+                    >
+                      <Select
+                        value={fg.action}
+                        onChange={(e) =>
+                          setGrounding({
+                            action: e.target.value as GroundingAction,
+                          })
+                        }
+                        data-testid="gr-grounding-action"
+                      >
+                        {GROUNDING_ACTIONS.map((a) => (
+                          <option key={a} value={a}>
+                            {groundingActionLabel(a)}
+                          </option>
+                        ))}
+                      </Select>
+                    </FormField>
+                    {fg.action === "revise" && (
+                      <>
+                        <SwitchField
+                          checked={fg.reviseWithTools}
+                          onCheckedChange={(v) =>
+                            setGrounding({ reviseWithTools: v })
+                          }
+                          label={t(
+                            "editor.guardrails.groundingReviseTools",
+                            "Let the rewrite consult the source tools",
+                          )}
+                          help={t(
+                            "editor.guardrails.groundingReviseToolsHelp",
+                            "The rewrite may call the source tools above that only read, never a transfer, a label, a case or another tool with an effect. The new reply is reviewed once more against what they returned, and if it is still flagged the Output template is sent.\n\nOff, the rewrite runs without tools and can only drop the claims or say the information is not available.",
+                          )}
+                          id="gr-grounding-revise-tools"
+                        />
+                        {fg.reviseWithTools && (
+                          <FormField
+                            label={t(
+                              "editor.guardrails.groundingReviseCalls",
+                              "Calls the rewrite may make",
+                            )}
+                            description={t(
+                              "editor.guardrails.groundingReviseCallsHint",
+                              "From 1 to {{max}}, the agent's tool calls per turn. Each call adds latency to a flagged reply.",
+                              { max: reviseCallsRange.max },
+                            )}
+                          >
+                            <NumberInput
+                              range={reviseCallsRange}
+                              value={
+                                groundingReviseCallsDraft ??
+                                String(fg.reviseMaxToolCalls)
+                              }
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setGroundingReviseCallsDraft(raw);
+                                if (
+                                  raw.trim() !== "" &&
+                                  inRange(Number(raw), reviseCallsRange)
+                                )
+                                  setGrounding({
+                                    reviseMaxToolCalls: Number(raw),
+                                  });
+                              }}
+                              onBlur={() => setGroundingReviseCallsDraft(null)}
+                              data-testid="gr-grounding-revise-calls"
+                            />
+                          </FormField>
+                        )}
+                      </>
+                    )}
+                    {(fg.action === "template" || fg.action === "handoff") && (
+                      <FormField
+                        label={
+                          fg.action === "template"
+                            ? t(
+                                "editor.guardrails.groundingTemplate",
+                                "Template message (the same one as Output)",
+                              )
+                            : t(
+                                "editor.guardrails.groundingHandoff",
+                                "Message to the customer (the same one as Output)",
+                              )
+                        }
+                      >
+                        <Textarea
+                          value={
+                            fg.action === "template"
+                              ? g.output.templateMessage
+                              : g.output.handoffMessage
+                          }
+                          onChange={(e) =>
+                            setDir(
+                              "output",
+                              fg.action === "template"
+                                ? { templateMessage: e.target.value }
+                                : { handoffMessage: e.target.value },
+                            )
+                          }
+                          rows={2}
+                          maxLength={TEMPLATE_MESSAGE_MAX}
+                          data-testid="gr-grounding-message"
+                        />
+                      </FormField>
+                    )}
+                    <FormField
+                      label={t(
+                        "editor.guardrails.groundingContext",
+                        "Earlier messages the reviewer reads",
+                      )}
+                      description={t(
+                        "editor.guardrails.groundingContextHint",
+                        "Customer and agent messages before the turn, past conversations with this contact included. Sources from the last 60 messages and the memory of past conversations count too. 0-40.",
+                      )}
+                    >
+                      <NumberInput
+                        range={GUARDRAIL_RANGES.groundingContextMessages}
+                        value={
+                          groundingContextDraft ?? String(fg.contextMessages)
+                        }
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setGroundingContextDraft(raw);
+                          if (
+                            raw.trim() !== "" &&
+                            inRange(
+                              Number(raw),
+                              GUARDRAIL_RANGES.groundingContextMessages,
+                            )
+                          )
+                            setGrounding({ contextMessages: Number(raw) });
+                        }}
+                        onBlur={() => setGroundingContextDraft(null)}
+                        data-testid="gr-grounding-context"
+                      />
+                    </FormField>
+                    {/* The reviewer's model, drawn exactly as every other model of its own (the
+                    suggestion reviewer, the choice check): the same fields, no title of its own. */}
+                    <ModelOverrideFields
+                      value={groundingOverride}
+                      onChange={(update) =>
+                        setGrounding(
+                          groundingFromForm(update(groundingOverride)),
+                        )
+                      }
+                      parent={guardrailsModel}
+                      credBaseUrl={groundingCredBaseUrl}
+                      credentialError={
+                        refusals.groundingCredential ?? undefined
+                      }
+                      sameAsLabel={t(
+                        "editor.guardrails.groundingSameModel",
+                        "Same as the guardrails",
+                      )}
+                      credentialHint={t(
+                        "editor.guardrails.groundingCredentialHint",
+                        "Required when the reviewer uses another provider; without its own key, replies go out unreviewed.",
+                      )}
+                      baseURLHint={t(
+                        "editor.reviewBaseURLHint",
+                        "Required for OpenAI-compatible endpoints, unless the credential already carries one.",
+                      )}
+                    />
+                  </>
+                )}
+              </Section>
+              <Section
                 id="gr-external"
                 icon={Webhook}
                 title={t("editor.guardrails.external", "External check")}
@@ -947,6 +1455,8 @@ export function GuardrailsTab({
         saving={saving}
         onSave={onSave}
         onDiscard={onDiscard}
+        // The reviewer's endpoint checks, as every own-model section holds its save on them.
+        saveDisabled={groundingBlocksSave}
       />
     </div>
   );

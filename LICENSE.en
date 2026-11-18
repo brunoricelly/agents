@@ -1,0 +1,254 @@
+END USER LICENSE AGREEMENT (EULA)
+
+fazer.ai agents: Full/Pro Edition (Proprietary Software)
+
+Copyright (c) 2025-2026 FAZER.AI LTDA. All rights reserved.
+
+CONTROLLING LANGUAGE NOTICE: This document is an English translation
+provided for convenience only. The original Portuguese version of this
+Agreement (file LICENSE in this same repository) is the sole legally
+binding text. In the event of any discrepancy, ambiguity or conflict
+between this translation and the Portuguese version, the Portuguese
+version shall prevail.
+
+THIS IS A LEGAL AGREEMENT BETWEEN YOU (AN INDIVIDUAL OR LEGAL ENTITY)
+AND FAZER.AI LTDA. BY DOWNLOADING, COPYING, INSTALLING OR USING THE
+SOFTWARE, YOU REPRESENT THAT YOU HAVE READ, UNDERSTOOD AND AGREE TO BE
+BOUND BY ALL TERMS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT USE
+THE SOFTWARE.
+
+1. DEFINITIONS
+
+1.1. "Software" means the source code, file structure, scripts,
+configurations, documentation and any associated materials of fazer.ai agents, in its Full/Pro edition, distributed under this Agreement, in any version.
+
+1.2. "Licensor" means FAZER.AI LTDA, a private legal entity, holder of
+all proprietary rights over the Software.
+
+1.3. "Licensee" means the individual or legal entity that has obtained
+access to the Software by means of an Active Subscription.
+
+1.4. "Derivative Product" means any software, system, application or
+service developed by the Licensee using the Software as a basis,
+including modifications, additions, integrations and customizations
+made by the Licensee.
+
+1.5. "Active Subscription" means the paid relationship in force that
+secures the Licensee's access to the Software, in any of the
+arrangements published by the Licensor, including, among others:
+(i) a paid membership in a private community maintained by the
+Licensor; (ii) a standalone subscription to the Software; and (iii)
+holding an active license of another Licensor product whose offering
+includes access to the Software.
+
+1.6. "Third-Party Components" means the third-party software
+distributed with the Software or installed as its dependency, each
+licensed under its own terms, identified in the NOTICE file and in the
+dependency manifests (package.json and the lockfile).
+
+2. LICENSE GRANT
+
+2.1. Subject to full compliance with this Agreement, the Licensor
+grants the Licensee a perpetual, worldwide, non-exclusive,
+non-transferable license, revocable only under the conditions set
+forth in Section 8, over the versions of the Software downloaded
+during the period of Active Subscription.
+
+2.2. The license granted authorizes the Licensee to:
+
+   (a) use the Software for personal or commercial purposes, with no
+   limit on the number of Derivative Products;
+
+   (b) freely modify, adapt and customize the Software for the
+   creation of Derivative Products;
+
+   (c) distribute Derivative Products to end users, in open or closed
+   source form, free of charge or for consideration, subject to the
+   restrictions set forth in Section 3.
+
+3. RESTRICTIONS
+
+3.1. The Licensee is expressly prohibited from:
+
+   (a) redistributing, reselling, sublicensing, donating, lending,
+   renting or otherwise making the Software available, in whole or in
+   substantial part, to third parties;
+
+   (b) publishing the Software, in whole or in substantial part, in
+   public repositories, open hosting services, package registries,
+   marketplaces or any channel accessible to persons who do not hold
+   their own Active Subscription;
+
+   (c) sharing credentials, access, download links or copies of the
+   Software with individuals or legal entities that do not hold their
+   own Active Subscription;
+
+   (d) using the Software as a basis to create any product, template,
+   library, framework, service or educational material that competes,
+   directly or indirectly, with the Software itself;
+
+   (e) removing, hiding, altering or replacing copyright notices, this
+   Agreement (LICENSE / LICENSE.en), or authorship references contained
+   in the source code of the Software;
+
+   (f) reverse engineering any protection, verification or licensing
+   mechanisms eventually embedded in the Software, except to the
+   extent expressly permitted by applicable law.
+
+3.2. For purposes of this section, "substantial part" means any
+portion of the Software that retains recognizable value as a direct
+derivation of it, as reasonably assessed. This restriction does not
+apply to Derivative Products that, through the Licensee's own
+evolution, have acquired identity and functionality autonomous from
+the original Software.
+
+3.3. This Agreement does not license the Third-Party Components. Each
+remains governed exclusively by its own license, which prevails over
+this Agreement as to that component. The restrictions in Section 3.1
+reach only the Licensor's Software and do not reduce, condition or set
+aside any right that a Third-Party Component's license grants the
+Licensee, including those to copy, modify, redistribute, replace with
+the Licensee's own build, and reverse engineer that component, within
+the limits of that license. Section 3.1(e) forbids suppressing the
+Licensor's authorship notices and does not prevent replacing or
+removing a Third-Party Component.
+
+3.4. Components under the GNU Lesser General Public License, version 3,
+are used unmodified and loaded at runtime from files on disk, which the
+Licensee may replace with any interface-compatible version without
+recompiling the Software. The NOTICE file identifies each such
+component, where the text of its license accompanies the distribution,
+and how to replace it.
+
+3.5. The Licensee's operation of the Software in its own environment
+to provide services to its clients does not constitute a breach of
+Sections 3.1(a) and 3.1(c), including serving multiple clients isolated
+within the same deployment environment, granting those clients and
+their teams access, as users, to the Software's panel and functions,
+including under the Licensee's brand, and charging for the services
+provided, provided that the environment remains under the Licensee's
+administration and responsibility and no copies of the Software, its
+source code or its image, nor credentials for access to the Software
+provided by the Licensor to the Licensee, are delivered to clients.
+Delivery to a client of its own deployment environment for the
+Software, administered by the client itself, requires that the client
+hold its own Active Subscription.
+
+4. UPDATES
+
+4.1. Updates, fixes, new versions and supplementary materials of the
+Software will be made available exclusively to Licensees with an
+Active Subscription, during the period in which it remains in force.
+
+4.2. Termination of the Active Subscription, for any reason that does
+not constitute a breach of this Agreement, does not affect the
+perpetual right to use the versions of the Software already downloaded
+by the Licensee, but ends the right to access subsequent versions.
+
+4.3. The Licensor has no obligation to produce updates on any
+particular cadence, schedule, scope or format.
+
+5. ATTRIBUTION
+
+5.1. The Licensee is required to keep, in the source code of its
+Derivative Products, the file corresponding to this Agreement
+(LICENSE) and the copyright notices contained in the original files
+of the Software.
+
+5.2. There is no requirement to display credits, attributions or
+references to the Licensor in the user interface, public documentation,
+marketing materials or any other portion visible to the end user of
+the Derivative Product.
+
+6. INTELLECTUAL PROPERTY
+
+6.1. The Software is protected by Brazilian copyright law (Law No.
+9.610/1998), Brazilian software law (Law No. 9.609/1998) and
+applicable international treaties.
+
+6.2. This Agreement grants the Licensee a license to use. There is no
+transfer of title. All rights not expressly granted remain with the
+Licensor.
+
+6.3. The Licensee retains full title to its Derivative Products,
+without prejudice to the Licensor's rights over the Software itself
+and over any unmodified portions of it contained therein.
+
+7. WARRANTIES AND LIABILITY
+
+7.1. THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT
+WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING, BUT NOT LIMITED
+TO, WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE,
+ABSENCE OF DEFECTS, ABSENCE OF INTERRUPTIONS AND NON-INFRINGEMENT OF
+THIRD-PARTY RIGHTS.
+
+7.2. UNDER NO CIRCUMSTANCES SHALL THE LICENSOR, ITS PARTNERS,
+DIRECTORS, EMPLOYEES OR REPRESENTATIVES BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL OR PUNITIVE DAMAGES,
+INCLUDING LOST PROFITS, REVENUES, DATA, REPUTATION OR BUSINESS
+OPPORTUNITIES, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+INABILITY TO USE THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGES.
+
+7.3. Any liability of the Licensor, if recognized in court, shall be
+limited to the amount actually paid by the Licensee as subscription
+fees in the twelve (12) months preceding the event giving rise to the
+claim.
+
+8. TERMINATION
+
+8.1. This Agreement remains in force for as long as the Licensee uses
+the Software, except as provided in this section.
+
+8.2. The Licensor may immediately terminate the license granted, upon
+simple notice to the Licensee, in the event of breach of any provision
+of this Agreement, in particular the restrictions set forth in
+Section 3.
+
+8.3. In the event of termination for breach, the Licensee shall,
+within thirty (30) days from the date of notice: (i) cease all use of
+the Software; (ii) delete all copies of the Software in its
+possession or under its control; and (iii) remove the Software from
+all Derivative Products still in distribution or production. This
+obligation does not apply in case of mere termination of the Active
+Subscription without breach of this Agreement.
+
+8.4. Sections 3 (Restrictions), 6 (Intellectual Property), 7
+(Warranties and Liability), 9 (Governing Law and Forum) and 10
+(General Provisions) shall survive the termination of this Agreement.
+
+9. GOVERNING LAW AND FORUM
+
+9.1. This Agreement is governed by and construed in accordance with
+the laws of the Federative Republic of Brazil.
+
+9.2. The courts of the District of São Paulo, State of São Paulo,
+Brazil, are hereby elected as the competent venue to resolve any
+disputes arising out of this Agreement, with express waiver of any
+other, however privileged it may be.
+
+10. GENERAL PROVISIONS
+
+10.1. This Agreement constitutes the entire understanding between the
+parties regarding its subject matter, superseding any prior
+communications, agreements or understandings, whether oral or written.
+
+10.2. The eventual invalidity or unenforceability of any provision of
+this Agreement shall not affect the remaining provisions, which shall
+continue in full force.
+
+10.3. The Licensor's failure to enforce any provision of this
+Agreement shall not constitute a waiver of the right to enforce it at
+any time.
+
+10.4. The Licensor may update the terms of this Agreement in future
+versions of the Software. Versions already downloaded remain governed
+by the version of the Agreement in force at the time of the
+respective download.
+
+10.5. For matters relating to this Agreement, the Licensee shall
+contact the Licensor through the official channels published by the
+Licensor.
+
+FAZER.AI LTDA
+São Paulo, SP, Brazil

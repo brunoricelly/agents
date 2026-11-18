@@ -15,6 +15,8 @@ import {
   type TemplateDefinition,
 } from "@/modules/service-window/service";
 import {
+  type ActivityNoteKind,
+  CHATWOOT_ACTIVITY_NOTE_KEY,
   CHATWOOT_AUTH_HEADER,
   CHATWOOT_PLATFORM_SENT_KEY,
   CHATWOOT_REPLY_BY_OPERATOR_KEY,
@@ -119,9 +121,11 @@ export class ChatwootMissingTokenError extends Error {
 export const BOT_ENDPOINT_NOT_AUTHORIZED =
   "Access to this endpoint is not authorized for bots";
 
+// access_token_auth_helper.rb: the token is blank or matches no user.
+export const UNKNOWN_ACCESS_TOKEN = "Invalid Access Token";
+
 const KNOWN_AUTH_REASONS: ReadonlySet<string> = new Set([
-  // access_token_auth_helper.rb: the token is blank or matches no user.
-  "Invalid Access Token",
+  UNKNOWN_ACCESS_TOKEN,
   // access_token_auth_helper.rb: the endpoint is outside BOT_ACCESSIBLE_ENDPOINTS.
   BOT_ENDPOINT_NOT_AUTHORIZED,
   // ensure_current_account_helper.rb: the bot belongs to another account.
@@ -377,7 +381,9 @@ export interface AttachmentDownloadOptions {
   signal?: AbortSignal;
 }
 
-export type ChatwootMessageType = "outgoing" | "incoming";
+// `activity` is a gray row of the timeline's own, never delivered to the channel nor shown to the
+// contact; the engine writes one only to tell the team about a turn.
+export type ChatwootMessageType = "outgoing" | "incoming" | "activity";
 
 // A Chatwoot custom-attribute definition (account-level). `model` is one of conversation_attribute |
 // contact_attribute | task_attribute | company_attribute; `values` is populated only for list types.
@@ -715,6 +721,11 @@ export class ChatwootClient {
       // A name for this send, echoed back by Chatwoot so a delivery can be proved without comparing
       // text. Passed by callers with a resend to decide; every other create gets `engineSendId()`.
       sendId?: string;
+      // The engine's own note about a turn (`CHATWOOT_ACTIVITY_NOTE_KEY`). Private notes and
+      // activity rows only.
+      activity?: ActivityNoteKind;
+      // Extra keys of ours for the same rows, e.g. a turn-errors message's key. Same rule.
+      activityAttributes?: Record<string, string>;
     } = {},
   ): Promise<unknown> {
     return this.request(
@@ -727,9 +738,18 @@ export class ChatwootClient {
         message_type: opts.messageType ?? "outgoing",
         // NOTE: Only an opaque send name goes here: this bag reaches the CONTACT on a website inbox
         // (the widget's messages jbuilder renders it, and `Message#push_event_data` ships it), so
-        // nothing about the account's own state belongs in it.
+        // nothing about the account's own state belongs in it. The activity kind rides on private
+        // notes and activity rows only, which the widget never lists and Chatwoot never pushes to the
+        // contact (`MessageFinder` filters both, `ActionCableListener#contact_tokens` skips both).
         content_attributes: {
           [CHATWOOT_SEND_ID_KEY]: opts.sendId ?? engineSendId(),
+          ...(opts.activity &&
+          (opts.private === true || opts.messageType === "activity")
+            ? {
+                ...opts.activityAttributes,
+                [CHATWOOT_ACTIVITY_NOTE_KEY]: opts.activity,
+              }
+            : {}),
         },
       },
     );
@@ -739,11 +759,17 @@ export class ChatwootClient {
   sendPrivateNote(
     conversationId: number,
     content: string,
-    opts: { sendId?: string } = {},
+    opts: {
+      sendId?: string;
+      activity?: ActivityNoteKind;
+      activityAttributes?: Record<string, string>;
+    } = {},
   ): Promise<unknown> {
     return this.sendMessage(conversationId, content, {
       private: true,
       sendId: opts.sendId,
+      activity: opts.activity,
+      activityAttributes: opts.activityAttributes,
     });
   }
 
@@ -2553,12 +2579,10 @@ export class ChatwootClient {
     return Number.isInteger(id) && id > 0 ? id : null;
   }
 
-  // The kanban card (task) OBJECT linked to a conversation. The Pro fork embeds the whole card under
-  // `kanban_task` on the conversation payload (`json.kanban_task do … partial 'kanban/tasks/task'` —
-  // SAME shape as GET /kanban/tasks/:id), per conversations/_conversation.json.jbuilder.
-  // Returns the raw object so turn-prep builds the kanban context from ONE conversation
-  // GET (no extra task fetch); null when the conversation has no card. NOTE: the embedded board.steps
-  // carry only {id,name,color}; per-step description/cancelled come from the board_steps endpoint.
+  // The kanban card (task) OBJECT linked to a conversation, as the conversation payload embeds it
+  // under `kanban_task`: the whole card (same shape as GET /kanban/tasks/:id) on Pro builds before
+  // .168, only `{id}` from .168 on. null when the conversation has no card. `loadKanbanContext`
+  // reads the task endpoint when the object is the reference only.
   async kanbanTaskForConversation(
     conversationId: number,
   ): Promise<Record<string, unknown> | null> {
@@ -2610,6 +2634,36 @@ export async function fetchChatwootProfile(
     throw new ChatwootApiError(
       res.status,
       "GET /profile",
+      await authFailureDetail(res),
+    );
+  }
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+// One account as Chatwoot shows it to its members (`GET /api/v1/accounts/:id`), read for the
+// account's identity. Same guards and timeout as the profile; returns the raw JSON.
+export async function fetchChatwootAccount(
+  params: { baseUrl: string; token: string; accountId: number },
+  deps: ChatwootClientDeps = {},
+): Promise<unknown> {
+  const assertSafe = deps.assertSafe ?? assertSafeChatwootUrl;
+  await assertSafe(params.baseUrl);
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const root = params.baseUrl.replace(/\/+$/, "");
+  const res = await fetchImpl(`${root}/api/v1/accounts/${params.accountId}`, {
+    method: "GET",
+    headers: {
+      [CHATWOOT_AUTH_HEADER]: params.token,
+      accept: "application/json",
+    },
+    redirect: "error",
+    signal: AbortSignal.timeout(INTERACTIVE_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new ChatwootApiError(
+      res.status,
+      "GET /accounts/:id",
       await authFailureDetail(res),
     );
   }

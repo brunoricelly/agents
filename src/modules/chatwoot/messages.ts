@@ -1,6 +1,10 @@
 import type { VisualAttachment } from "@/modules/vision/extract-message";
 import type { UnreadFile } from "@/modules/vision/unread";
 import {
+  ACTIVITY_NOTE_KINDS,
+  type ActivityNoteKind,
+  CHATWOOT_ACTIVITY_NOTE_KEY,
+  CHATWOOT_ERRORS_KEY_KEY,
   CHATWOOT_PLATFORM_SENT_KEY,
   CHATWOOT_REPLY_TEXT_KEY,
   CHATWOOT_SEND_ID_KEY,
@@ -126,6 +130,18 @@ export interface ChatwootMessageRow {
   // `CHATWOOT_REPLY_TEXT_KEY`: the reply a voice note was rendered from, which a resend sends as
   // text. Optional because a hand-built row carries none.
   replyText?: string;
+  // `CHATWOOT_ACTIVITY_NOTE_KEY`: the engine's own note about a turn, and which kind. Optional
+  // because a hand-built row carries none.
+  activityNote?: ActivityNoteKind;
+  // `CHATWOOT_ERRORS_KEY_KEY`, on a turn-errors message: what failed, for the next turn's dedup.
+  activityErrorsKey?: string;
+}
+
+function isActivityNoteKind(v: unknown): v is ActivityNoteKind {
+  return (
+    typeof v === "string" &&
+    (ACTIVITY_NOTE_KINDS as readonly string[]).includes(v)
+  );
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -376,6 +392,18 @@ export function parseChatwootMessages(raw: unknown): ChatwootMessageRow[] {
           ? (ca[CHATWOOT_SEND_ID_KEY] as string)
           : null,
       platformSent: ca?.[CHATWOOT_PLATFORM_SENT_KEY] === true,
+      // NOTE: On the rows we write it on only (a private note, an activity row), so a contact's
+      // message that carries the key is still the contact's.
+      ...((item.private === true ||
+        messageTypeOf(item.message_type) === "activity") &&
+      isActivityNoteKind(ca?.[CHATWOOT_ACTIVITY_NOTE_KEY])
+        ? {
+            activityNote: ca?.[CHATWOOT_ACTIVITY_NOTE_KEY] as ActivityNoteKind,
+            ...(typeof ca?.[CHATWOOT_ERRORS_KEY_KEY] === "string"
+              ? { activityErrorsKey: ca[CHATWOOT_ERRORS_KEY_KEY] as string }
+              : {}),
+          }
+        : {}),
     });
   }
   out.sort((a, b) => a.id - b.id);

@@ -6,20 +6,73 @@ import {
 import {
   type GuardrailDirectionConfig,
   type GuardrailsConfig,
+  groundingHasSources,
   guardrailCredentialRef,
   readGuardrailsConfig,
 } from "@/modules/guardrails/settings";
+import { overrideResolution } from "./modelOverrideForm";
 
 // Whether the playground's "Run guardrails" toggle is usable: the same hard requirements the runtime
 // has (modules/guardrails/gate), the feature switched on and its OWN credential. Under `hold` a
 // missing credential still screens (every turn is held), so the operator has to be able to turn it
-// off. A configured external check calls out on every turn, so it also needs the switch. A direction
+// off. A configured external check calls out on every turn, and so does a factual-grounding reviewer
+// with its own key on a turn a source answered, so both need the switch. A direction
 // being off is not checked here: the gate returns "not-run" for it at no cost.
-export function playgroundGuardrailsUsable(g: GuardrailsConfig): boolean {
+// `credBaseUrls` are the endpoints the vault holds on the guardrails credential and on the reviewer's
+// own one, which outrank the typed fields exactly as they do at runtime.
+export function playgroundGuardrailsUsable(
+  g: GuardrailsConfig,
+  credBaseUrls: GroundingCredBaseUrls = NO_CRED_BASE_URLS,
+): boolean {
   return (
     g.enabled &&
-    (!!guardrailCredentialRef(g) || g.onFailure === "hold" || !!g.external.url)
+    (!!guardrailCredentialRef(g) ||
+      g.onFailure === "hold" ||
+      !!g.external.url ||
+      (g.factualGrounding.enabled &&
+        groundingHasSources(g.factualGrounding) &&
+        groundingReviewerCalls(g, credBaseUrls)))
   );
+}
+
+// Whether the reviewer can call out: its override of the guardrails chat model resolves, with a key
+// to run on (its own, the guardrails one at the same destination) or none needed (a keyless
+// OpenAI-compatible endpoint). The same resolution the runtime makes.
+export interface GroundingCredBaseUrls {
+  guardrails: string | null;
+  grounding: string | null;
+}
+
+const NO_CRED_BASE_URLS: GroundingCredBaseUrls = {
+  guardrails: null,
+  grounding: null,
+};
+
+function groundingReviewerCalls(
+  g: GuardrailsConfig,
+  credBaseUrls: GroundingCredBaseUrls,
+): boolean {
+  const fg = g.factualGrounding;
+  const r = overrideResolution(
+    {
+      provider: fg.provider ?? "",
+      model: fg.model,
+      credentialRef: fg.credentialRef ?? "",
+      baseURL: fg.baseURL ?? "",
+    },
+    {
+      provider: g.provider,
+      credentialRef: g.credentialRef ?? "",
+      baseURL: credBaseUrls.guardrails ?? g.baseURL ?? "",
+    },
+    credBaseUrls.grounding,
+  );
+  if (!r.runnable) return false;
+  // Inheriting the guardrails key needs one, unless that model is a keyless OpenAI-compatible
+  // endpoint (resolveGroundingReviewer).
+  return r.credential === "agent"
+    ? !!g.credentialRef || r.provider === "openai-compatible"
+    : true;
 }
 
 // The agent editor's view of the stored `guardrails` block: the runtime reader, with the capped

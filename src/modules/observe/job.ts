@@ -771,13 +771,20 @@ export function labelHistoryFromRows(
 // The private notes already on the conversation, oldest first, newest `limit`. Written by anyone —
 // this watcher on an earlier tick, another watcher, the responder, a colleague — because the
 // question the block answers is "what does this conversation already say", and it is the same
-// question whoever wrote the answer.
+// question whoever wrote the answer. The engine's own activity notes are the exception: they say
+// what an agent ran, not what the conversation is about.
 export function notesFromRows(
   rows: ChatwootMessageRow[],
   limit: number,
 ): string[] {
   const all = rows
-    .filter((m) => m.private && !m.isReaction && m.content.trim().length > 0)
+    .filter(
+      (m) =>
+        m.private &&
+        !m.isReaction &&
+        m.activityNote === undefined &&
+        m.content.trim().length > 0,
+    )
     .sort((a, b) => a.id - b.id)
     .slice(-limit)
     .map((m) =>
@@ -1005,6 +1012,9 @@ export async function readObserveEvidence(p: {
   const transcript = transcriptFromRows(rows, p.windowMessages, {
     ownBotIds,
     whatsappProvider: conv?.inbox?.provider ?? null,
+    // NOTE: kept for the `customer_choice` judge, which reads each message against the day it was
+    // written; the prompt renders the lines undated, since it passes no timezone.
+    dated: true,
   });
   // Read off the SAME rows, after the reset boundary like everything else: a note about the episode
   // the operator wiped is not part of this one either.
@@ -1284,6 +1294,8 @@ export async function runObserve(
     inboxId: conv?.inboxId ?? null,
     threadId,
     base,
+    // The observer's tool lines keep their full text like a reply's do, under the same setting.
+    fullDetailRetentionDays: cfg?.fullDetailRetentionDays ?? null,
   };
   // WHAT THE OBSERVATION WROTE, so the line can say it: Chatwoot keeps no history of a label
   // write. Collected from the tool, filtered to the operator's vocabulary (label-writes.ts),
@@ -1308,12 +1320,23 @@ export async function runObserve(
             model: decisions.model,
             engine: { engine: "decisions" },
           };
+  // Set once the model has been handed the prompt, so a tick that a fence then stops (superseded,
+  // retired) still keeps the prompt it sent when the agent keeps full turn detail.
+  let promptSent = false;
   const line = (
     status: "ok" | "error" | "skipped",
     detail: Record<string, unknown>,
     level: "info" | "warn" | "error" = status === "ok" ? "info" : "warn",
   ) =>
     emitFlowEvent(flow, {
+      ...(promptSent
+        ? {
+            full: {
+              kind: "system_prompt" as const,
+              text: cfg.systemPromptAudit,
+            },
+          }
+        : {}),
       stage: "observe",
       level,
       status,
@@ -1612,6 +1635,22 @@ export async function runObserve(
           conversationId,
           threadId,
           expiresOn: deadline,
+          // NOTE: the conversation the tick read, by role: the graph's own state is one rendered
+          // prompt, and a choice judged on it would be the whole frame read as the customer's words.
+          // A `decisions` rule's action keeps no transcript, and refuses, as a rule's action does.
+          ...(decisions
+            ? {}
+            : {
+                choiceTranscript: () =>
+                  transcript.map((l) => ({
+                    role:
+                      l.role === "customer" || l.role === "assistant"
+                        ? l.role
+                        : "attendant",
+                    text: l.text,
+                    at: l.at ?? null,
+                  })),
+              }),
           // NOTE: the burst's triggering message, exposed to HTTP and code tools as {{message_id}}
           // as on a reactive turn. Null on an `on_resolve` tick: the placeholder is then absent, as
           // for a nudge.
@@ -1634,7 +1673,13 @@ export async function runObserve(
             ? { conversationLabelsRead: { labels: current, at: labelsAskedAt } }
             : {}),
         },
-        { buildNativeTools, mcp: deps.mcp, flow },
+        {
+          buildNativeTools,
+          mcp: deps.mcp,
+          flow,
+          makeModel: deps.makeModel,
+          modelPriority: "background",
+        },
       ),
       deadline,
     );
@@ -2106,6 +2151,7 @@ export async function runObserve(
   // Both halves: the config's signal cancels the provider request, and `underSignal` guarantees
   // this function stops waiting whatever a link in the chain does with the signal.
   try {
+    promptSent = true;
     const result = await underSignal(
       graph.invoke(
         {
@@ -2195,6 +2241,7 @@ export async function runObserve(
         ...(labelWrites.length > 0 ? { labels: labelWrites } : {}),
       },
       errorMessage: msg,
+      full: { kind: "system_prompt", text: cfg.systemPromptAudit },
     });
     if (committed) return { outcome: "done" };
     return { outcome: "fail", error: `observe: ${msg}` };
@@ -2215,6 +2262,8 @@ export async function runObserve(
       labelsBefore: current === null ? null : current.length,
       ...(labelWrites.length > 0 ? { labels: labelWrites } : {}),
     },
+    // The observer's audited prompt, whole, when the agent keeps full turn detail.
+    full: { kind: "system_prompt", text: cfg.systemPromptAudit },
   });
   return { outcome: "done" };
 }

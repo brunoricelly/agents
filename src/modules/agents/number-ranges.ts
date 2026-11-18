@@ -116,6 +116,12 @@ export const GUARDRAIL_RANGES = {
   threshold: numberRange(0, 1),
   // Earlier messages the input check reads beside the customer's; 0 judges the message alone.
   contextMessages: intRange(0, 20),
+  // Calls the factual-grounding rewrite may make to the check's sources; the second review reads them.
+  // Held by the schema to the turn limit's own range; the write boundary also refuses a value above the
+  // agent's `limits.maxToolCalls` (assertSettingsReviseToolCalls), which the schema cannot see.
+  reviseMaxToolCalls: intRange(1, LIMITS_RANGES.maxToolCalls.max),
+  // Earlier messages the factual-grounding reviewer reads; 0 reads only the turn.
+  groundingContextMessages: intRange(0, 40),
 } as const;
 
 // A knowledge hit's cosine distance; 0 would drop every hit, and nothing is farther than 2.
@@ -125,6 +131,12 @@ export const GROUNDING_RANGES = {
 
 // A delay is a value and a unit, and what the runtime waits is capped at 30 days in minutes. The value's
 // range follows the unit, so 100000 days is refused instead of read as 30.
+export const OBSERVABILITY_RANGES = {
+  // Days an agent keeps its full turn detail. A quarter at most, so a forgotten
+  // setting is bounded; the effective window is also capped by FLOWLOG_RETENTION_DAYS.
+  fullDetailRetentionDays: intRange(1, 90),
+} as const;
+
 export const DELAY_MAX_MINUTES = 43_200;
 export type DelayUnit = "minutes" | "hours" | "days";
 export const DELAY_RANGES: Record<DelayUnit, NumberRange> = {

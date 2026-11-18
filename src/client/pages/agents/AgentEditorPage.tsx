@@ -96,6 +96,7 @@ import {
 } from "@/modules/agents/config-health";
 import { configIssueMessage } from "@/modules/agents/config-health-message";
 import { worstFirst } from "@/modules/agents/config-health-severity";
+import { readLimitsConfig } from "@/modules/agents/limits";
 import { type AgentMode, normalizeAgentMode } from "@/modules/agents/mode";
 import { protectedResolveLabels } from "@/modules/agents/resolve-labels";
 import { collectOversizedTextChanges } from "@/modules/agents/text-caps";
@@ -114,6 +115,7 @@ import {
   type ContactFieldsConfig,
   readContactFieldsConfig,
 } from "@/modules/chatwoot/contact-fields";
+import { readConversationNotesConfig } from "@/modules/conversation-notes/settings";
 import {
   DECISION_ACTION_TOOLS,
   decisionsBlockFingerprint,
@@ -131,6 +133,7 @@ import { DEFAULT_CALL_VOICE } from "@/modules/voice-call/settings";
 import {
   BehaviorTab,
   type ContactAuthState,
+  type ConversationNotesState,
   type MemoryState,
   MONITORING_SECTIONS,
   type ModelFallbackState,
@@ -164,6 +167,11 @@ import {
   readCallsFormState,
 } from "./callsFormState";
 import { fromChannelRedirectForm } from "./channelRedirectSave";
+import {
+  type ChoiceCheckState,
+  choiceCheckToForm,
+  choiceCheckToStored,
+} from "./choiceCheckFormState";
 import {
   contactAuthGateEmpty,
   contactAuthRuleToSave,
@@ -612,6 +620,7 @@ function readBehaviorState(a: Agent) {
     writableAttributes: readWritableAttributesState(s.setCustomAttribute),
     updateKanbanTaskInstructions: str(tg.update_kanban_task),
     toolPreconditions: parseToolPreconditionRows(s.toolPreconditions),
+    choiceCheck: choiceCheckToForm(s),
     businessHoursId: a.businessHoursId ?? "",
     followUpHoursId: a.followUpHoursId ?? "",
     settings: s,
@@ -701,6 +710,8 @@ function readBehaviorState(a: Agent) {
       onHumanReply:
         ((s.takeover ?? {}) as Record<string, unknown>).onHumanReply !== false,
     },
+    // NOTE: Off unless the stored bag says otherwise, through readConversationNotesConfig.
+    conversationNotes: readConversationNotesConfig(s),
     // NOTE: through the SAME reader the runtime uses, not a hand-rolled check: a bag that came from
     // REST or an import can carry the string "true", which the runtime honors — reading it stricter
     // here would show the switch off while values were being logged, and would then persist that lie
@@ -1167,6 +1178,8 @@ function AgentEditor() {
   const [takeover, setTakeover] = useState<TakeoverState>({
     onHumanReply: true,
   });
+  const [conversationNotes, setConversationNotes] =
+    useState<ConversationNotesState>({ toolsUsed: "off", errors: "off" });
   const [otherInboxes, setOtherInboxes] = useState<OtherInboxesState>(() =>
     readOtherInboxesState({}),
   );
@@ -1252,6 +1265,10 @@ function AgentEditor() {
   const [toolPreconditions, setToolPreconditions] = useState<
     ToolPreconditionRow[]
   >([]);
+  // The customer_choice judge's own model, saved with the rules it serves (Tools tab).
+  const [choiceCheck, setChoiceCheck] = useState<ChoiceCheckState>(() =>
+    choiceCheckToForm({}),
+  );
   // Operator usage guidance for update_kanban_task (Tools-tab config). Persisted in
   // agent.settings.toolGuidance.update_kanban_task; synced only by syncToolConfig.
   const [updateKanbanTaskInstructions, setUpdateKanbanTaskInstructions] =
@@ -1361,6 +1378,8 @@ function AgentEditor() {
       guardrails.enabled && guardrails.classifier === "chat",
     guardrailsClassifierShown:
       guardrails.enabled && guardrails.classifier === "decisions",
+    guardrailsGroundingModelShown:
+      guardrails.enabled && guardrails.factualGrounding.enabled,
     followUpEnabled: followUp.enabled,
     followUpSteps: followUp.steps.length,
     snoozedFollowUpEnabled:
@@ -1457,6 +1476,7 @@ function AgentEditor() {
     "settings.contactAuth.credentialRef": contactAuth.credentialRef,
     "settings.memory.compaction.credentialRef": memory.credentialRef,
     "settings.knowledge.suggestionReview.credentialRef": review.credentialRef,
+    "settings.choiceCheck.credentialRef": choiceCheck.credentialRef,
     "settings.modelFallback.credentialRef": modelFallback.credentialRef,
     // NOTE: Through the writer: an untouched block goes out as stored, not as the form holds it.
     "settings.monitoring.decisions.credentialRef": decisionsBlockToStore(
@@ -1469,6 +1489,8 @@ function AgentEditor() {
       guardrails.decisions.credentialRef,
     "settings.guardrails.external.credentialRef":
       guardrails.external.credentialRef,
+    "settings.guardrails.factualGrounding.credentialRef":
+      guardrails.factualGrounding.credentialRef,
     "availability.awayMessage": awayMessage.trim(),
     "contactAuth.denyMessage": contactAuth.denyMessage.trim(),
     // NOTE: `buildSettings` stores null for an empty prompt or one still at the default, so an untouched
@@ -1699,6 +1721,7 @@ function AgentEditor() {
     setLabelRemoval(b.labelRemoval);
     setWritableAttributes(b.writableAttributes);
     setToolPreconditions(b.toolPreconditions);
+    setChoiceCheck(b.choiceCheck);
     if (!keepGuidance) {
       setCrossInboxCase(b.crossInboxCase);
       setSendImage(b.sendImage);
@@ -1737,6 +1760,7 @@ function AgentEditor() {
     setObservation(b.observation);
     setModelFallback(b.modelFallback);
     setTakeover(b.takeover);
+    setConversationNotes(b.conversationNotes);
     setOtherInboxes(b.otherInboxes);
     setAttributeContext(b.attributeContext);
     setContactFields(b.contactFields);
@@ -1790,6 +1814,7 @@ function AgentEditor() {
     setObservation((prev) => withDecisionsOf(b.observation, prev));
     if (chat) setModelFallback(b.modelFallback);
     setTakeover(b.takeover);
+    setConversationNotes(b.conversationNotes);
     setOtherInboxes(b.otherInboxes);
     setAttributeContext(b.attributeContext);
     setContactFields(b.contactFields);
@@ -2046,6 +2071,7 @@ function AgentEditor() {
         )
           ? f.observability.fullDetailUntil?.toISOString()
           : null,
+        fullDetailRetentionDays: f.observability.fullDetailRetentionDays,
       },
       memory: f.memory,
       modelFallback: f.modelFallback,
@@ -2054,6 +2080,7 @@ function AgentEditor() {
       attributeContext: f.attributeContext,
       contactFields: f.contactFields,
       takeover: f.takeover,
+      conversationNotes: f.conversationNotes,
       otherInboxes: f.otherInboxes,
     };
   }
@@ -2087,6 +2114,7 @@ function AgentEditor() {
       attributeContext,
       contactFields,
       takeover,
+      conversationNotes,
       otherInboxes,
     } = f;
     return {
@@ -2197,6 +2225,10 @@ function AgentEditor() {
         writable: contactFields.writable,
       },
       takeover: { onHumanReply: takeover.onHumanReply },
+      conversationNotes: {
+        toolsUsed: conversationNotes.toolsUsed,
+        errors: conversationNotes.errors,
+      },
       ...otherInboxesPatch(otherInboxes, agentMode === "monitoring"),
     };
   }
@@ -2290,6 +2322,7 @@ function AgentEditor() {
     attributeContext: typeof attributeContext;
     contactFields: typeof contactFields;
     takeover: typeof takeover;
+    conversationNotes: typeof conversationNotes;
     otherInboxes: typeof otherInboxes;
     observability: typeof observability;
     memory: MemoryState;
@@ -2305,6 +2338,7 @@ function AgentEditor() {
     labelRemoval: typeof labelRemoval;
     writableAttributes: WritableAttributesState;
     toolPreconditions: typeof toolPreconditions;
+    choiceCheck: ChoiceCheckState;
     grants: GrantState[];
     review: SuggestionReviewState;
   };
@@ -2333,6 +2367,7 @@ function AgentEditor() {
     attributeContext,
     contactFields,
     takeover,
+    conversationNotes,
     otherInboxes,
     observability,
     memory,
@@ -2348,6 +2383,7 @@ function AgentEditor() {
     labelRemoval,
     writableAttributes,
     toolPreconditions,
+    choiceCheck,
     grants,
     review,
   };
@@ -2356,6 +2392,7 @@ function AgentEditor() {
     SnapForm,
     | "handoff"
     | "toolPreconditions"
+    | "choiceCheck"
     | "protectedLabels"
     | "allowedLabels"
     | "outsideAllowedLabels"
@@ -2393,6 +2430,7 @@ function AgentEditor() {
       attributeContext: b.attributeContext,
       contactFields: b.contactFields,
       takeover: b.takeover,
+      conversationNotes: b.conversationNotes,
       otherInboxes: b.otherInboxes,
       observability: b.observability,
       memory: b.memory,
@@ -2408,6 +2446,7 @@ function AgentEditor() {
       labelRemoval: b.labelRemoval,
       writableAttributes: b.writableAttributes,
       toolPreconditions: b.toolPreconditions,
+      choiceCheck: b.choiceCheck,
       grants: mapGrants(syncedGrants),
       review: suggestionReviewToForm(a.settings),
     };
@@ -2493,6 +2532,7 @@ function AgentEditor() {
         writableAttributes: serializeWritableAttributes(f.writableAttributes),
         updateKanbanTaskInstructions: guidance.updateKanbanTaskInstructions,
         toolPreconditions: f.toolPreconditions,
+        choiceCheck: f.choiceCheck,
         crossInboxCase: guidance.crossInboxCase,
         sendImage: guidance.sendImage,
         resolveConversation: guidance.resolveConversation,
@@ -2843,6 +2883,10 @@ function AgentEditor() {
   // t('editor.configIssuePending.suggestionReviewModel', 'The suggestion-reviewer credential is referenced but not filled in yet, so knowledge suggestions reach the queue unreviewed.')
   // t('editor.configIssueUnresolved.suggestionReviewModel', 'The suggestion-reviewer credential no longer exists, so knowledge suggestions reach the queue unreviewed.')
   // t('editor.configIssueWrongKind.suggestionReviewModel', 'The suggestion-reviewer credential is a type that cannot be used as an API key, so knowledge suggestions reach the queue unreviewed. Pick a credential that holds a single key.')
+  // t('editor.configIssue.choiceCheckModel', 'A separate model is set for the choice check but its configuration cannot run, so every tool that requires the customer\'s choice is refused. Check its provider, model, key and endpoint.')
+  // t('editor.configIssuePending.choiceCheckModel', 'The choice-check credential is referenced but not filled in yet, so every tool that requires the customer\'s choice is refused.')
+  // t('editor.configIssueUnresolved.choiceCheckModel', 'The choice-check credential no longer exists, so every tool that requires the customer\'s choice is refused.')
+  // t('editor.configIssueWrongKind.choiceCheckModel', 'The choice-check credential is a type that cannot be used as an API key, so every tool that requires the customer\'s choice is refused. Pick a credential that holds a single key.')
   // t('editor.configIssueUnresolved.vision', 'The image-reading credential no longer exists, so images and documents are not read.')
   // t('editor.configIssueUnresolved.decisions', 'The classifier\'s API key no longer exists, so this agent decides nothing.')
   // t('editor.configIssueUnresolved.embedding', 'A knowledge base needs indexing, but the embedding credential no longer exists.')
@@ -2961,6 +3005,9 @@ function AgentEditor() {
       suggestionReviewToForm(syncedAgentRef.current?.settings).credentialRef,
     ),
     savedModelFallbackCredentialBaseURL: savedModelFallbackCredBaseUrl,
+    savedChoiceCheckCredentialBaseURL: vaultBaseUrl(
+      choiceCheckToForm(syncedAgentRef.current?.settings).credentialRef,
+    ),
     ttsNormalize: tts.normalize,
     ttsNormalizeProvider: tts.normalizeProvider,
     ttsNormalizeModel: tts.normalizeModel,
@@ -3325,7 +3372,10 @@ function AgentEditor() {
       !!tts.credentialRef &&
       (tts.provider !== "elevenlabs" || !!tts.voice.trim()),
     fileInput: vision.enabled && !!vision.credentialRef,
-    guardrails: playgroundGuardrailsUsable(guardrails),
+    guardrails: playgroundGuardrailsUsable(guardrails, {
+      guardrails: vaultBaseUrl(guardrails.credentialRef ?? ""),
+      grounding: vaultBaseUrl(guardrails.factualGrounding.credentialRef ?? ""),
+    }),
   };
 
   // Live draft sent with each playground turn: the unsaved prompt/model/settings (never grants —
@@ -3431,6 +3481,7 @@ function AgentEditor() {
     setObservation((prev) => withDecisionsOf(b.observation, prev));
     setModelFallback(b.modelFallback);
     setTakeover(b.takeover);
+    setConversationNotes(b.conversationNotes);
     setOtherInboxes(b.otherInboxes);
     setAttributeContext(b.attributeContext);
     setContactFields(b.contactFields);
@@ -3653,6 +3704,7 @@ function AgentEditor() {
       kanban: kanbanJson,
       toolGuidance: toolGuidanceJson,
       toolPreconditions: toolPreconditionsJson,
+      choiceCheck: choiceCheckToStored(choiceCheck),
       setLabels: {
         ...existingSetLabels,
         protected: protectedList,
@@ -3687,6 +3739,7 @@ function AgentEditor() {
         g.updateKanbanTaskInstructions,
       ],
       toolPreconditions: src.toolPreconditions,
+      choiceCheck: src.choiceCheck,
       setLabels: [
         src.protectedLabels,
         src.allowedLabels,
@@ -3781,6 +3834,7 @@ function AgentEditor() {
       kanban: kanbanJson,
       toolGuidance: toolGuidanceJson,
       toolPreconditions: toolPreconditionsJson,
+      choiceCheck: choiceCheckToStored(src.choiceCheck),
       setLabels: {
         ...existingSetLabels,
         protected: protectedList,
@@ -3816,6 +3870,7 @@ function AgentEditor() {
         handoff,
         guidance: savedGuidance,
         toolPreconditions,
+        choiceCheck,
         protectedLabels,
         allowedLabels,
         outsideAllowedLabels,
@@ -3838,6 +3893,7 @@ function AgentEditor() {
       handoff,
       guidance: formGuidance,
       toolPreconditions,
+      choiceCheck,
       protectedLabels,
       allowedLabels,
       outsideAllowedLabels,
@@ -5199,6 +5255,22 @@ function AgentEditor() {
                   updateKanbanTaskInstructions={updateKanbanTaskInstructions}
                   toolPreconditions={toolPreconditions}
                   setToolPreconditions={setToolPreconditions}
+                  choiceCheck={choiceCheck}
+                  setChoiceCheck={setChoiceCheck}
+                  agentModel={{
+                    provider: modelAfterSave.provider,
+                    credentialRef: modelAfterSave.credentialRef,
+                    baseURL: modelAfterSaveBaseUrl,
+                  }}
+                  choiceCheckCredBaseUrl={vaultBaseUrl(
+                    choiceCheck.credentialRef,
+                  )}
+                  choiceCheckCredentialError={
+                    refusal.at(
+                      "settings.choiceCheck.credentialRef",
+                      currentRef.current["settings.choiceCheck.credentialRef"],
+                    ) ?? undefined
+                  }
                   setUpdateKanbanTaskInstructions={
                     setUpdateKanbanTaskInstructions
                   }
@@ -5410,6 +5482,8 @@ function AgentEditor() {
                 setObservability={setObservability}
                 takeover={takeover}
                 setTakeover={setTakeover}
+                conversationNotes={conversationNotes}
+                setConversationNotes={setConversationNotes}
                 otherInboxes={otherInboxes}
                 setOtherInboxes={setOtherInboxes}
                 attributeContext={attributeContext}
@@ -5504,8 +5578,21 @@ function AgentEditor() {
 
             {tab === "guardrails" && (
               <GuardrailsTab
+                agentId={id}
                 guardrails={guardrails}
                 setGuardrails={setGuardrails}
+                guardrailsCredBaseUrl={vaultBaseUrl(
+                  guardrails.credentialRef ?? "",
+                )}
+                groundingCredBaseUrl={vaultBaseUrl(
+                  guardrails.factualGrounding.credentialRef ?? "",
+                )}
+                knowledgeBases={catalog?.knowledgeBases}
+                onCatalogChange={refreshCatalog}
+                maxToolCalls={
+                  readLimitsConfig({ limits: limitsToStored(limits) })
+                    .maxToolCalls
+                }
                 refusals={{
                   credential: refusal.at(
                     "settings.guardrails.credentialRef",
@@ -5549,6 +5636,12 @@ function AgentEditor() {
                     "settings.guardrails.external.credentialRef",
                     currentRef.current[
                       "settings.guardrails.external.credentialRef"
+                    ],
+                  ),
+                  groundingCredential: refusal.at(
+                    "settings.guardrails.factualGrounding.credentialRef",
+                    currentRef.current[
+                      "settings.guardrails.factualGrounding.credentialRef"
                     ],
                   ),
                 }}

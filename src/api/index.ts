@@ -5,11 +5,13 @@ import { fullFormats } from "elysia/type-system/format";
 import { adminController } from "@/api/features/admin/admin.controller";
 import { authController } from "@/api/features/auth/auth.controller";
 import { brandingController } from "@/api/features/branding/branding.controller";
+import { dashboardViewerController } from "@/api/features/dashboard-viewer/viewer.controller";
 import { healthController } from "@/api/features/health/health.controller";
 import { i18nController } from "@/api/features/i18n/i18n.controller";
 import { passkeysController } from "@/api/features/passkeys/passkeys.controller";
 import { realtimeController } from "@/api/features/realtime/realtime.controller";
 import { updatesController } from "@/api/features/updates/updates.controller";
+import { clientChannelGate } from "@/api/lib/client-channel-gate";
 import { agentsController } from "@/api/v1/agents.controller";
 import { alertChannelsController } from "@/api/v1/alert-channels.controller";
 import { apiKeysController } from "@/api/v1/api-keys.controller";
@@ -17,8 +19,10 @@ import { auditController } from "@/api/v1/audit.controller";
 import { businessHoursController } from "@/api/v1/business-hours.controller";
 import { chatwootController } from "@/api/v1/chatwoot.controller";
 import { chatwootAdminController } from "@/api/v1/chatwoot-admin.controller";
+import { clientAppsController } from "@/api/v1/client-apps.controller";
 import { codeToolsController } from "@/api/v1/code-tools.controller";
 import { dashboardController } from "@/api/v1/dashboard.controller";
+import { dashboardsController } from "@/api/v1/dashboards.controller";
 import { documentApprovalsController } from "@/api/v1/document-approvals.controller";
 import { documentTemplatesController } from "@/api/v1/document-templates.controller";
 import { documentsController } from "@/api/v1/documents.controller";
@@ -43,6 +47,7 @@ import {
   oauthMcpVaultController,
 } from "@/api/v1/oauth-mcp.controller";
 import { occurrencesController } from "@/api/v1/occurrences.controller";
+import { sdkController, sdkPreflight } from "@/api/v1/sdk.controller";
 import { tenantSettingsController } from "@/api/v1/tenant-settings.controller";
 import { toolsController } from "@/api/v1/tools.controller";
 import { v1Controller } from "@/api/v1/v1.controller";
@@ -117,6 +122,9 @@ function injectTenantHeaderParam(spec: unknown): void {
 
 const api = new Elysia()
   // Off, the client channel answers like a missing route, ahead of auth and the body (see the gate).
+  .onRequest(clientChannelGate)
+  // The SDK turn's preflight, ahead of the instance-wide CORS plugin (see sdkPreflight).
+  .onRequest(sdkPreflight)
   // DEV-only: post-process the OpenAPI document served at /docs/json to prefill x-tenant-id (see
   // injectTenantHeaderParam). Registered before the openapi plugin so this global hook also wraps the
   // plugin's own spec route; a no-op outside dev or off the spec path.
@@ -189,6 +197,16 @@ const api = new Elysia()
             name: "Dashboard",
             description: "KPIs, time series & cost metrics.",
           },
+          {
+            name: "Dashboards",
+            description:
+              "Dashboards an admin arranges: panels, their queries and their data.",
+          },
+          {
+            name: "Dashboard viewers",
+            description:
+              "A dashboard by its public address, for people outside the account the dashboard's list admits.",
+          },
           { name: "Agents", description: "Agent config, tools, playground." },
           {
             name: "Resources",
@@ -260,8 +278,12 @@ const api = new Elysia()
   .use(tenantSettingsController)
   .use(webhooksController)
   .use(apiKeysController)
+  .use(clientAppsController)
+  .use(sdkController)
   .use(auditController)
   .use(dashboardController)
+  .use(dashboardsController)
+  .use(dashboardViewerController)
   .use(logsController)
   .use(alertChannelsController)
   .use(instanceHealthController)

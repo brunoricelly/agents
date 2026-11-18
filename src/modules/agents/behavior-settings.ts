@@ -1,4 +1,5 @@
 import { readModelFallbackConfig } from "@/graph/fallback-settings";
+import { readChoiceCheckConfig } from "@/graph/tools/choice-check-settings";
 import { readLimitsConfig } from "@/modules/agents/limits";
 import { GROUNDING_RANGES } from "@/modules/agents/number-ranges";
 import { readResolveConversationConfig } from "@/modules/agents/resolve-labels";
@@ -16,6 +17,7 @@ import { readChannelRedirectConfig } from "@/modules/channel-redirect/service";
 import { readAttributeContextConfig } from "@/modules/chatwoot/attributes";
 import { readContactFieldsConfig } from "@/modules/chatwoot/contact-fields";
 import { readContactAuthConfig } from "@/modules/contact-auth/settings";
+import { readConversationNotesConfig } from "@/modules/conversation-notes/settings";
 import { readCrossInboxCaseConfig } from "@/modules/cross-inbox-case/settings";
 import { readDebounceConfig } from "@/modules/debounce/settings";
 import {
@@ -83,6 +85,7 @@ export interface BehaviorSettings {
   // NOTE: The second block whose default is ON (see modules/handoff/settings for why), and it is kept
   // apart from `handoff` above because the Tools tab REPLACES that one wholesale.
   takeover: ReturnType<typeof readTakeoverConfig>;
+  conversationNotes: ReturnType<typeof readConversationNotesConfig>;
   sendImage: ReturnType<typeof readSendImageConfig>;
   // NOTE: The labels resolve_conversation writes itself, before the close.
   resolveConversation: ReturnType<typeof readResolveConversationConfig>;
@@ -119,6 +122,8 @@ export interface BehaviorSettings {
     allowed: ReturnType<typeof readWritableAttributes>;
   };
   toolPreconditions: ReturnType<typeof readToolPreconditionsForDisplay>;
+  // NOTE: All four fields null is the agent's own model, as for the reviewer.
+  choiceCheck: ReturnType<typeof readChoiceCheckConfig>;
   monitoring: ReturnType<typeof readMonitoringConfig>;
 }
 
@@ -138,6 +143,7 @@ export const BEHAVIOR_SETTINGS_KEYS = [
   "snoozedFollowUp",
   "handoff",
   "takeover",
+  "conversationNotes",
   "sendImage",
   "resolveConversation",
   "crossInboxCase",
@@ -158,6 +164,7 @@ export const BEHAVIOR_SETTINGS_KEYS = [
   "setLabels",
   "setCustomAttribute",
   "toolPreconditions",
+  "choiceCheck",
   "monitoring",
 ] as const;
 export type BehaviorSettingsKey = (typeof BEHAVIOR_SETTINGS_KEYS)[number];
@@ -183,6 +190,7 @@ export function readBehaviorSettings(
     snoozedFollowUp: readSnoozedFollowUpConfig(settings),
     handoff: readHandoffConfig(settings),
     takeover: readTakeoverConfig(settings),
+    conversationNotes: readConversationNotesConfig(settings),
     sendImage: readSendImageConfig(settings),
     resolveConversation: readResolveConversationConfig(settings),
     crossInboxCase: readCrossInboxCaseConfig(settings),
@@ -208,6 +216,7 @@ export function readBehaviorSettings(
     },
     setCustomAttribute: { allowed: readWritableAttributes(settings) },
     toolPreconditions: readToolPreconditionsForDisplay(settings),
+    choiceCheck: readChoiceCheckConfig(settings),
     monitoring: readMonitoringConfig(settings),
   };
 }
@@ -228,6 +237,7 @@ export interface BehaviorSettingsPatch {
   snoozedFollowUp?: Record<string, unknown>;
   handoff?: Record<string, unknown>;
   takeover?: Record<string, unknown>;
+  conversationNotes?: Record<string, unknown>;
   sendImage?: Record<string, unknown>;
   resolveConversation?: Record<string, unknown>;
   crossInboxCase?: Record<string, unknown>;
@@ -248,6 +258,7 @@ export interface BehaviorSettingsPatch {
   setLabels?: Record<string, unknown>;
   setCustomAttribute?: Record<string, unknown>;
   toolPreconditions?: Record<string, unknown>;
+  choiceCheck?: Record<string, unknown>;
   monitoring?: Record<string, unknown>;
 }
 

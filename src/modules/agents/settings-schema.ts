@@ -15,6 +15,7 @@ import {
   LIMITS_RANGES,
   MODEL_FALLBACK_RANGES,
   MONITORING_RANGES,
+  OBSERVABILITY_RANGES,
   SERVICE_WINDOW_RANGES,
   SPLIT_RANGES,
   TTS_SPEAKABLE_RANGES,
@@ -45,6 +46,7 @@ import {
 } from "@/modules/agents/tool-preconditions";
 import { REDIRECT_DELAY_UNITS } from "@/modules/channel-redirect/service";
 import { CONTACT_FIELDS } from "@/modules/chatwoot/contact-fields";
+import { CONVERSATION_NOTE_FORMATS } from "@/modules/conversation-notes/settings";
 import {
   CARRY_ATTACHMENTS_DEFAULTS,
   CARRY_FILE_TYPES,
@@ -62,11 +64,14 @@ import {
 } from "@/modules/flowlog/settings";
 import { FOLLOW_UP_DELAY_UNITS } from "@/modules/followups/settings";
 import {
+  GROUNDING_ACTIONS,
   GUARDRAIL_ACTIONS,
   GUARDRAIL_CLASSIFIERS,
   GUARDRAIL_FAILURE_MODES,
   GUARDRAIL_THRESHOLD_KEYS,
   isExternalCheckUrl,
+  MAX_REFERENCE_KNOWLEDGE_BASES,
+  MAX_SOURCE_TOOLS,
 } from "@/modules/guardrails/settings";
 import { HANDOFF_MODES } from "@/modules/handoff/settings";
 import {
@@ -553,6 +558,11 @@ const takeover = z.looseObject({
     ),
 });
 
+const conversationNotes = z.looseObject({
+  toolsUsed: z.enum(CONVERSATION_NOTE_FORMATS).optional(),
+  errors: z.enum(CONVERSATION_NOTE_FORMATS).optional(),
+});
+
 const limits = z.looseObject({
   maxToolCalls: ranged(LIMITS_RANGES.maxToolCalls)
     .optional()
@@ -586,25 +596,31 @@ const availability = z.looseObject({
 
 // The local rule, asked before `url` (which is then called only under `askEndpointAfterRule`). One
 // flat union: a nested one publishes an `anyOf` wrapper per level and refuses the same values.
+// `effect` is declared on every top-level shape because the MCP argument parse drops a key the shape does not name, and a dropped `exclude` would store the opposite rule.
+const contactAuthRuleEffect = z.enum(["serve", "exclude"]).optional();
 const contactAuthConditions = [
   z.object({
     kind: z.literal("allowlist"),
     phones: z.array(z.string()).optional(),
     identifiers: z.array(z.string()).optional(),
+    effect: contactAuthRuleEffect,
   }),
   z.object({
     kind: z.literal("attribute"),
     scope: z.enum(["conversation", "contact"]),
     key: nonBlank("must not be blank"),
     equals: nonBlank("must not be blank").optional(),
+    effect: contactAuthRuleEffect,
   }),
   z.object({
     kind: z.literal("conversation_type"),
     type: z.enum(["group", "individual"]),
+    effect: contactAuthRuleEffect,
   }),
   z.object({
     kind: z.literal("label"),
     label: nonBlank("must not be blank"),
+    effect: contactAuthRuleEffect,
   }),
 ] as const;
 
@@ -625,12 +641,13 @@ const contactAuthRule = z
           ]),
         }),
       ),
+      effect: contactAuthRuleEffect,
     }),
     z.null(),
   ])
   .optional()
   .describe(
-    "allowlist 1-500 entries; all/any 1-10 conditions, one level; null clears",
+    "allowlist 1-500 entries; all/any 1-10 conditions, one level; effect exclude inverts the rule; null clears",
   );
 
 // The descriptions carry only what a caller cannot read off the shape: clamps, refusals, and what
@@ -866,6 +883,12 @@ const observability = z.looseObject({
     .describe(
       `ISO instant the log debug mode ends, at most ${FULL_DETAIL_MAX_HOURS}h ahead; until then this agent's log detail is stored whole instead of cut at 2000 chars`,
     ),
+  fullDetailRetentionDays: ranged(OBSERVABILITY_RANGES.fullDetailRetentionDays)
+    .nullable()
+    .optional()
+    .describe(
+      "days each turn's full tool results and prompt are kept (null = off)",
+    ),
 });
 
 const memory = z.looseObject({
@@ -915,6 +938,15 @@ const knowledge = z.looseObject({
       baseURL: baseURL(),
     })
     .optional(),
+});
+
+// The customer_choice judge's model, as an override of the agent's (`resolveModelOverride`). All four
+// absent judges on the agent's model; one that cannot run refuses every guarded call.
+const choiceCheck = z.looseObject({
+  provider: oneOf(MODEL_PROVIDERS).nullable().optional(),
+  model: z.string().nullable().optional(),
+  credentialRef: credentialRef(),
+  baseURL: baseURL(),
 });
 
 const modelFallback = z.looseObject({
@@ -1122,6 +1154,45 @@ const guardrails = z
       .describe(
         "an endpoint that answers allow, replace or block for each reply to a customer message; a block fires output.action, a failure follows onFailure",
       ),
+    factualGrounding: z
+      .looseObject({
+        enabled: z.boolean().optional(),
+        sourceTools: z
+          .array(z.string())
+          .max(MAX_SOURCE_TOOLS)
+          .optional()
+          .describe(
+            "tools whose results are sources; runs only when one returned",
+          ),
+        referenceKnowledgeBaseIds: z
+          .array(z.string().regex(/^[1-9][0-9]{0,17}$/))
+          .max(MAX_REFERENCE_KNOWLEDGE_BASES)
+          .optional(),
+        action: oneOf(GROUNDING_ACTIONS)
+          .optional()
+          .describe("revise = one more generation told the claims"),
+        contextMessages: ranged(
+          GUARDRAIL_RANGES.groundingContextMessages,
+        ).optional(),
+        reviseWithTools: z
+          .boolean()
+          .optional()
+          .describe(
+            "revise: the rewrite may call the read-only sources (default true)",
+          ),
+        reviseMaxToolCalls: ranged(GUARDRAIL_RANGES.reviseMaxToolCalls)
+          .optional()
+          .describe("revise: at most limits.maxToolCalls (default 3)"),
+        provider: oneOf(MODEL_PROVIDERS)
+          .nullable()
+          .optional()
+          .describe("null = the guardrails model"),
+        model: z.string().nullable().optional(),
+        credentialRef: credentialRef(),
+        baseURL: baseURL(),
+      })
+      .optional()
+      .describe("reviews the reply against recent source results"),
     onFailure: oneOf(GUARDRAIL_FAILURE_MODES)
       .optional()
       .describe(
@@ -1294,10 +1365,17 @@ const preconditionCondition = z.looseObject({
   ).optional(),
 });
 
+// Discriminated by `kind`, so a refused field is told at its own path inside the kind it belongs to
+// (the write boundary trims and names it) instead of the union being told whole.
+const condition = z.discriminatedUnion("kind", [
+  preconditionCondition,
+  z.looseObject({ kind: z.literal("customer_choice") }),
+]);
+
 const toolPreconditions = guardableToolKeys(
   z.union([
-    preconditionCondition,
-    z.array(preconditionCondition).min(1).max(TOOL_PRECONDITION_CONDITIONS_MAX),
+    condition,
+    z.array(condition).min(1).max(TOOL_PRECONDITION_CONDITIONS_MAX),
     // NOTE: NULL, and it is the only way to REMOVE a rule over this surface. The merge treats each
     // tool's value as a replacement and an absent key as "leave it alone", so without a tombstone
     // there is no deletion at all — an empty object just replaces the rule with an unparseable one.
@@ -1308,7 +1386,7 @@ const toolPreconditions = guardableToolKeys(
     z.null(),
   ]),
 ).describe(
-  `per-tool precondition, keyed by the name the model calls (native, toolpack, HTTP, code, \`mcp__<server>__<tool>\`); \`null\` removes one. One condition, or a list of up to ${TOOL_PRECONDITION_CONDITIONS_MAX} that must ALL hold. \`key\` is the attribute that must be set on \`scope\`, \`equals\` the required value (omit for any). Unmet, the call does not run and the model is told what is missing.`,
+  `per-tool precondition, keyed by the name the model calls (native, toolpack, HTTP, code, \`mcp__<server>__<tool>\`); \`null\` removes one. One condition, or a list of up to ${TOOL_PRECONDITION_CONDITIONS_MAX} that must ALL hold. \`key\` is the attribute that must be set on \`scope\`, \`equals\` the required value (omit for any). \`customer_choice\`: the customer said or confirmed every value of the call. Unmet, the call does not run and the model is told what is missing.`,
 );
 
 // What a monitoring agent does with what it reads. Descriptions kept short: the MCP schema ceiling
@@ -1381,6 +1459,7 @@ export const BEHAVIOR_PATCH_SHAPE = {
   snoozedFollowUp: snoozedFollowUp.optional(),
   handoff: handoff.optional(),
   takeover: takeover.optional(),
+  conversationNotes: conversationNotes.optional(),
   limits: limits.optional(),
   availability: availability.optional(),
   contactAuth: contactAuth.optional(),
@@ -1401,6 +1480,7 @@ export const BEHAVIOR_PATCH_SHAPE = {
   setLabels: setLabels.optional(),
   setCustomAttribute: setCustomAttribute.optional(),
   toolPreconditions: toolPreconditions.optional(),
+  choiceCheck: choiceCheck.optional(),
   monitoring: monitoring.optional(),
 } satisfies z.ZodRawShape;
 
