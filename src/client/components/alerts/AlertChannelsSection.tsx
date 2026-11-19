@@ -896,16 +896,16 @@ export function AlertChannelsSection() {
                   {ch.stages.length > 0
                     ? ch.stages.map((s) => flowStageLabel(s, t)).join(", ")
                     : t("alerts.allStages", "All stages")}
-                  {ch.excludeEvents.length > 0 &&
+                  {(ch.excludeEvents?.length ?? 0) > 0 &&
                     ` · ${t("alerts.leftOutEvents", "Except: {{events}}", {
-                      events: ch.excludeEvents
+                      events: ch.excludeEvents!
                         .map((e) => alertEventLabel(e, t))
                         .join(", "),
                     })}`}
-                  {ch.excludeAgentIds.length > 0 && " · "}
-                  {ch.excludeAgentIds.length > 0 &&
+                  {(ch.excludeAgentIds?.length ?? 0) > 0 && " · "}
+                  {(ch.excludeAgentIds?.length ?? 0) > 0 &&
                     t("alerts.excludedCount", "{{count}} agents excluded", {
-                      count: ch.excludeAgentIds.length,
+                      count: ch.excludeAgentIds!.length,
                     })}
                   {signingLabel(ch, t)}
                   {" · "}
