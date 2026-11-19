@@ -179,8 +179,8 @@ describe("branding admin mutations", () => {
         tenantId: null,
         actorId: 42n,
         actorType: "mcp",
-        action: "branding.update",
-        target: "branding:1",
+        action: "branding.set",
+        target: "branding:global",
       },
     ]);
   });
@@ -229,8 +229,14 @@ describe("branding admin mutations", () => {
     expect(db.audits()).toMatchObject([
       {
         tenantId: null,
-        action: "branding.asset_set",
-        after: { kind: "logo", variant: "dark", contentType: "image/png" },
+        action: "branding_asset.set",
+        target: "branding:asset:logo:dark",
+        after: {
+          kind: "logo",
+          variant: "dark",
+          present: true,
+          mime: "image/png",
+        },
       },
     ]);
   });
@@ -375,7 +381,7 @@ describe("branding admin mutations", () => {
     }
   });
 
-  test("rolls back the reference and removes temporary bytes when audit fails", async () => {
+  test("rolls back the reference and leaves no orphan bytes when audit fails", async () => {
     const db = fakeDb();
     db.failAudit();
     await expect(
@@ -388,45 +394,52 @@ describe("branding admin mutations", () => {
       ),
     ).rejects.toThrow("audit unavailable");
     expect(db.row()).toBeNull();
+    // The row never named the file, so the failed write removes it under the branding lock.
     const stored = (await readdir(storageDir)).filter((name) =>
       name.startsWith("mark-"),
     );
-    expect(stored).toHaveLength(1);
-    expect(stored[0]).not.toContain(".tmp-");
-    expect(await Bun.file(join(storageDir, stored[0] as string)).exists()).toBe(
-      true,
-    );
+    expect(stored).toHaveLength(0);
   });
 
-  test("replacement and clear retain immutable finalized bytes", async () => {
-    const oldKey = "logo-light.png";
-    await writeFile(join(storageDir, oldKey), png);
-    const seeded = {
+  test("replacement and clear drop only bytes the committed row no longer names", async () => {
+    const oldLogo = "logo-light-old.png";
+    const oldMark = "mark-light-old.png";
+    await writeFile(join(storageDir, oldLogo), png);
+    await writeFile(join(storageDir, oldMark), png);
+    const db = fakeDb({
       ...defaultRow(),
-      logoLightKey: oldKey,
-      markLightKey: oldKey,
-    };
-    const db = fakeDb(seeded);
+      logoLightKey: oldLogo,
+      markLightKey: oldMark,
+    });
 
-    await setBrandingAsset(
+    const dto = await setBrandingAsset(
       superAdmin,
       "logo",
       "light",
       upload("image/png", png),
       db.client,
     );
-    expect(await readdir(storageDir)).toContain(oldKey);
+    expect(dto.logo.light).toBe(true);
+    const names = await readdir(storageDir);
+    // The superseded logo is gone, the live one (named by the row) exists, the mark is untouched.
+    expect(names).not.toContain(oldLogo);
+    expect(names).toContain(db.row()?.logoLightKey as string);
+    expect(names).toContain(oldMark);
 
     await clearBrandingAsset(superAdmin, "mark", "light", db.client);
-    expect(await Bun.file(join(storageDir, oldKey)).exists()).toBe(true);
-    await clearBrandingAsset(superAdmin, "mark", "light", db.client);
+    expect(await Bun.file(join(storageDir, oldMark)).exists()).toBe(false);
     expect(db.audits().at(-1)).toMatchObject({
       tenantId: null,
-      action: "branding.asset_clear",
+      action: "branding_asset.clear",
     });
+
+    // Nothing left to clear is not a clearance: no second audit row.
+    const before = db.audits().length;
+    await clearBrandingAsset(superAdmin, "mark", "light", db.client);
+    expect(db.audits()).toHaveLength(before);
   });
 
-  test("clear does not inspect or remove a finalized asset after commit", async () => {
+  test("clear still commits when the old file cannot be removed", async () => {
     const oldKey = "logo-dark.png";
     await mkdir(join(storageDir, oldKey));
     const db = fakeDb({ ...defaultRow(), logoDarkKey: oldKey });
@@ -436,8 +449,9 @@ describe("branding admin mutations", () => {
     expect(dto.logo.dark).toBe(false);
     expect(db.row()?.logoDarkKey).toBeNull();
     expect(db.audits().at(-1)).toMatchObject({
-      action: "branding.asset_clear",
+      action: "branding_asset.clear",
     });
+    // Removal is best-effort after the commit; a failure costs disk, never the clear.
     expect(await readdir(storageDir)).toContain(oldKey);
     await rm(join(storageDir, oldKey), { recursive: true, force: true });
   });

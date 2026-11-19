@@ -716,14 +716,23 @@ describe.skipIf(!dbUp)("a human reply ends the agent's attendance", () => {
       data: { mode: "test" },
     });
     const conv = 8450;
-    await deliver(conv, { ...customerSays("oi") });
-    await deliver(conv, { ...deviceReply("já te respondo") });
-    expect(toggles(conv).length).toBe(0);
-    expect(liveStatus.get(conv) ?? "pending").toBe("pending");
-    await suDb.agent.update({
-      where: { id: agentDbId },
-      data: { mode: "production" },
-    });
+    try {
+      await deliver(conv, { ...customerSays("oi") });
+      // The test-mode silence parks the conversation `open` for the team on the customer's first
+      // message (the Pro's park). That is not a takeover, so the count is read AFTER it: the
+      // person's reply must add no toggle of its own and no takeover row.
+      const afterPark = toggles(conv).length;
+      await deliver(conv, { ...deviceReply("já te respondo") });
+      expect(toggles(conv).length).toBe(afterPark);
+      expect(await takeoverRows(conv)).toEqual([]);
+    } finally {
+      // Restored even when an assertion throws: left in test mode, every later test in this file
+      // would run against the wrong agent.
+      await suDb.agent.update({
+        where: { id: agentDbId },
+        data: { mode: "production" },
+      });
+    }
   });
 
   // The mirror is what decides whether an ALREADY RUNNING turn may post (the runtime rechecks
