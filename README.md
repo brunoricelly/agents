@@ -12,7 +12,7 @@ Falam como gente, agendam, cobram e vendem. Self-hosted, com qualquer modelo.
 
 **Português (Brasil)** · [English](README-en.md)
 
-![Free: Apache 2.0](https://img.shields.io/badge/Free-Apache%202.0-3B82F6)
+![Pro: EULA](https://img.shields.io/badge/Pro-EULA-8B5CF6)
 ![Bun](https://img.shields.io/badge/Bun-000?logo=bun&logoColor=fff)
 ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=fff)
 ![React 19](https://img.shields.io/badge/React%2019-149ECA?logo=react&logoColor=fff)
@@ -40,16 +40,15 @@ Do primeiro comando ao agente atendendo no WhatsApp, conduzido por um **agente d
 **macOS e Linux**
 
 ```bash
-curl -fsSL https://app.fazer.ai/api/agents/install.sh | bash
+curl -fsSL https://app.fazer.ai/api/agents/install-pro.sh | bash
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-irm https://app.fazer.ai/api/agents/install.ps1 | iex
+irm https://app.fazer.ai/api/agents/install-pro.ps1 | iex
 ```
 
-A [versão Pro](https://app.fazer.ai/#/agents) tem o próprio instalador, liberado para assinantes.
 
 Três skills acompanham a operação, desde a instalação ao uso no dia a dia:
 

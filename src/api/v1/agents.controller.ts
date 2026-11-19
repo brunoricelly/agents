@@ -1,10 +1,12 @@
 import { Elysia, t } from "elysia";
+import { clientTurnFields } from "@/api/lib/client-turn-body";
 import { currentLocale } from "@/api/lib/i18n";
 import { doc, errors } from "@/api/lib/openapi";
 import { parseQueryText } from "@/api/lib/query-filters";
 import { confirmStepUp, STEP_UP_PASSWORD_DESCRIPTION } from "@/api/lib/step-up";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
+import type { ClientToolAnswer, ClientToolSpec } from "@/graph/client-tools";
 import { requireDbId } from "@/lib/db-id";
 import {
   AppError,
@@ -33,6 +35,9 @@ import {
 } from "@/modules/agents/service";
 import { exportAgent, importAgent } from "@/modules/agents/transfer";
 import { listOutOfOfficeInboxes } from "@/modules/chatwoot/management";
+import { runClientTurn } from "@/modules/client-channel/service";
+import { streamClientTurn } from "@/modules/client-channel/stream";
+import { readAgentFullDetailUsage } from "@/modules/flowlog/full-detail";
 import {
   GUARDRAIL_HEALTH_WINDOW_HOURS,
   guardrailHealthWindowStart,
@@ -120,14 +125,14 @@ import { setUpAgentCalls } from "@/modules/voice-call/setup";
 // translate('errors.settingsExpectedValid', 'a valid value')
 // translate('errors.unknownSettingsField', 'Unknown field `{{field}}`: it no longer exists, so it is not stored. Remove it from the request.')
 // translate('errors.debugWindowTooLong', 'The log debug mode can be armed for at most {{hours}}h at a time.')
-// translate('errors.invalidToolPrecondition', '`{{tool}}` has an invalid precondition: every condition must name an attribute scope and key, and a list holds 1 to 10 conditions.')
+// translate('errors.invalidToolPrecondition', '`{{tool}}` has an invalid precondition: every condition is a customer choice or names an attribute scope and key, and a list holds 1 to 10 conditions.')
 // translate('errors.decisionArgRequired', 'Rule {{rule}}: `{{tool}}` requires the argument `{{arg}}`. Give it a fixed value or a field to fill it from.')
 // translate('errors.decisionArgUnknown', 'Rule {{rule}}: `{{tool}}` has no argument `{{arg}}`.')
 // translate('errors.decisionArgType', 'Rule {{rule}}: the value of `{{arg}}` is not of the type `{{tool}}` takes for it.')
 // translate('errors.decisionArgSourceType', 'Rule {{rule}}: the field that fills `{{arg}}` is not of the type `{{tool}}` takes for it.')
 // translate('errors.decisionToolUnknown', 'Rule {{rule}}: there is no tool named `{{tool}}`.')
 // translate('errors.contactFieldNotInContext', 'A contact field the agent may update must also be in its context: {{fields}}.')
-// translate('errors.invalidContactAuthRule', 'The contact authorization rule is invalid: a list needs 1 to 500 entries, phones with 8 to 15 digits (country code included) and identifiers up to 200 characters; an attribute rule needs a scope and a key; a conversation type is group or individual; a label is not empty; all or any holds 1 to 10 of those, never another all or any.')
+// translate('errors.invalidContactAuthRule', 'The contact authorization rule is invalid: a list needs 1 to 500 entries, phones with 8 to 15 digits (country code included) and identifiers up to 200 characters; an attribute rule needs a scope and a key; a conversation type is group or individual; a label is not empty; all or any holds 1 to 10 of those, never another all or any; the effect, on the rule only, is serve or exclude.')
 // translate('errors.retiredLabelSetting', '`settings.{{key}}` was retired: say which labels exist and which exclude each other in the `set_labels` usage guidance.')
 // translate('errors.tooManyProtectedLabels', '`Labels off limits` takes at most {{max}} labels.')
 // translate('errors.tooManyAllowedLabels', '`Labels it may add` takes at most {{max}} labels.')
@@ -531,6 +536,31 @@ export const agentsController = new Elysia({
       detail: doc(
         "Get agent configuration health",
         'The configuration warnings the agent editor shows, computed server-side over the SAVED agent: a feature switched on with no credential, a credential referenced but never filled, a credential the vault no longer holds, two settings that cancel each other out, and text past the cap its reader keeps. Each issue carries a `severity` — `blocking` (the agent does not answer, or answers without a protection whose switch reads "on"), `degraded` (it answers, and a feature that is on does not run) or `advisory` (nothing is off; the operator has a choice to make) — plus the same sentence the console shows, in the language of Accept-Language. `unchecked` names the live readings this call did not take (Chatwoot, guardrail health), because both of those fail as an empty result that reads exactly like a clean one — an empty `unchecked` is what makes a clean answer trustworthy. Shape: `{ agentId, agentName, healthy, counts, issues[], unchecked[] }`, where `healthy` is true when no blocking and no degraded issue is live.',
+      ),
+      response: errors(400, 401, 403, 404),
+      requireRole: "TENANT_ADMIN",
+      params: t.Object({
+        id: t.String({
+          description: "Agent id, a BigInt encoded as a decimal string.",
+        }),
+      }),
+    },
+  )
+  // What the agent's kept full turn detail costs: the editor shows it beside the
+  // setting, since a retention meant to stay on is read by what it uses, not by a warning.
+  .get(
+    "/:id/full-detail-usage",
+    async ({ tenantContext, params }) => ({
+      instance: instanceIdentity,
+      ...(await readAgentFullDetailUsage(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      )),
+    }),
+    {
+      detail: doc(
+        "Get the agent's full-detail usage",
+        "What this agent keeps of its turns' full detail (`settings.observability.fullDetailRetentionDays`, every tool result and the audited system prompt whole, beside the log lines cut at 2,000 characters) and what that is using now. `retentionDays` is the setting (null = off), `effectiveDays` the days a line written now is kept (the setting, capped by `FLOWLOG_RETENTION_DAYS`), `lines` the log lines whose full text is still kept, and `bytes` what the distinct texts they point to take on disk, compressed. A text identical across lines is stored once, and one shared with another agent counts for both. Read the texts themselves on `GET /api/v1/conversations/:id` (`trail[].fullOutput`).",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -1122,6 +1152,76 @@ export const agentsController = new Elysia({
         }),
       }),
       body: playgroundTurnBodySchema,
+    },
+  )
+  // SPIKE: the client channel (modules/client-channel). Called by the host application's SERVER
+  // with a tenant API key; its browser runs the returned calls and the server resumes the turn.
+  .post(
+    "/:id/client/turn",
+    async ({ tenantContext, params, body, request, server }) => {
+      const ctx = ctxOrThrow(tenantContext);
+      // NOTE: a turn has no overall deadline and stays silent until it answers, so Bun's idle timeout
+      // (30 seconds under Elysia, and not reset by what the stream writes) would cut a long one. The
+      // turn itself bounds the request: each model call and tool has its own deadline.
+      server?.timeout(request, 0);
+      const turn = {
+        ctx,
+        agentId: requireDbId(params.id),
+        threadId: body.threadId,
+        user: body.user,
+        message: body.message,
+        answers: body.answers as Record<string, ClientToolAnswer> | undefined,
+        context: body.context,
+        clientTools: body.clientTools as ClientToolSpec[],
+      };
+      if (!request.headers.get("accept")?.includes("text/event-stream"))
+        return await runClientTurn(turn);
+      return await streamClientTurn(
+        (onEvent) => runClientTurn({ ...turn, onEvent }),
+        {
+          acceptLanguage: request.headers.get("accept-language"),
+        },
+      );
+    },
+    {
+      detail: {
+        ...doc(
+          "Run client channel turn",
+          "Runs a turn whose tools the host application declares and runs in its browser. Answers either with the reply or with the client tool calls to run, which are answered on the same route. The thread is bound to the user (and scope) the host states: a thread minted for another user or scope answers 404. With `Accept: text/event-stream` the same answer comes as Server-Sent Events: a `tool` event (`{type, phase, name, ok?}`) as each server-side tool starts and ends, a `ping` every 15 seconds, then one `pending` or `done` event carrying the JSON answer. A refusal after the first event arrives as an `error` event (`{status, error}`).",
+        ),
+        // Off (CLIENT_CHANNEL_ENABLED), the reference leaves the route out; it answers 404 then
+        // (src/api/lib/client-channel-gate.ts).
+        hide: !config.clientChannel.enabled,
+      },
+      response: errors(400, 401, 403, 404, 409, 422, 429, 500, 502),
+      requireRole: "TENANT_ADMIN",
+      params: t.Object({
+        id: t.String({
+          description: "Agent id, a BigInt encoded as a decimal string.",
+        }),
+      }),
+      body: t.Object({
+        threadId: t.Optional(t.String()),
+        user: t.Object(
+          {
+            id: t.String({
+              minLength: 1,
+              maxLength: 255,
+              pattern: "^(?!app:|anon:)",
+              description:
+                "The host's stable id for the user. `app:` and `anon:` lead the ids of an embedding app's users and are refused here.",
+            }),
+            name: t.Optional(t.String({ maxLength: 255 })),
+            scope: t.Optional(t.String({ minLength: 1, maxLength: 255 })),
+            email: t.Optional(t.String({ format: "email", maxLength: 255 })),
+          },
+          {
+            description:
+              "The host's signed-in user, as its server states it: a stable id, an optional display name, an optional scope such as an organization, and the email the team replies to when the agent opens a case in the team's inbox.",
+          },
+        ),
+        ...clientTurnFields,
+      }),
     },
   )
   // Lists the agent's tools (name/description/category + which are auto-simulated) so the

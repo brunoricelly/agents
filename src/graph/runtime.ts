@@ -44,6 +44,11 @@ import { renderInboundMessage } from "@/modules/chatwoot/render";
 import type { NormalizedChatwootEvent } from "@/modules/chatwoot/types";
 import type { AuthContext } from "@/modules/contact-auth/check";
 import { withAuthContextSection } from "@/modules/contact-auth/context";
+import { postToolsUsedNote } from "@/modules/conversation-notes/tools-used";
+import {
+  postTurnErrors,
+  TurnErrors,
+} from "@/modules/conversation-notes/turn-errors";
 import { recordConversationError } from "@/modules/conversations/error";
 import { armNothingToAnswer } from "@/modules/conversations/nothing-to-answer";
 import {
@@ -79,6 +84,7 @@ import {
   screenedByOperator,
   screenedText,
 } from "@/modules/guardrails/gate";
+import { buildGroundingGate } from "@/modules/guardrails/grounding-gate";
 import {
   applyGuardrailHandoff,
   GuardrailHandoffFailedError,
@@ -109,6 +115,11 @@ import {
   turnLimitSettingsUrl,
   turnLimitVerdict,
 } from "@/modules/turn-limit/service";
+import {
+  hiddenNotesDetail,
+  hiddenNotesThisTurn,
+} from "./anthropic-progress-notes";
+import { thinkingDroppedThisTurn } from "./anthropic-thinking-binding";
 import {
   attendanceHasStarted,
   claimAttendanceBoundary,
@@ -841,13 +852,32 @@ export async function runLoadedTurn(
     decided = claim.won;
     return decided;
   };
-  return runTurnBody({ ...params, claimBeforeSend });
+  // The closing line of a completed transfer, asked only after the ordinary claim lost: the same
+  // burst, claimed past the silences (a dispensal, a moved mark) that the hand-over itself caused, and
+  // still refused by any claim another turn holds. Memoized, so one turn sends one line.
+  let transferDecided: boolean | null = null;
+  const claimForTransfer = async (): Promise<boolean> => {
+    if (transferDecided !== null) return transferDecided;
+    const claim = await claimReplyBurst({
+      tenantId: params.tenantId,
+      conversationDbId: target.conversationDbId,
+      toMessageId: target.toMessageId,
+      maxHandledAllowed: target.maxHandledAllowed,
+      messageIds: target.messageIds,
+      initiatedBy: "transfer",
+      base,
+    });
+    transferDecided = claim.won;
+    return transferDecided;
+  };
+  return runTurnBody({ ...params, claimBeforeSend, claimForTransfer });
 }
 
 // `RunLoadedTurnParams` plus the claim gate the wrapper above built. Not on the public type because
 // no caller may supply it; absent (the playground, no triggering message), it answers yes.
 type RunTurnBodyParams = RunLoadedTurnParams & {
   claimBeforeSend?: () => Promise<boolean>;
+  claimForTransfer?: () => Promise<boolean>;
 };
 
 // Whether a read receipt on this channel can reach anything. Unknown counts as WhatsApp: the
@@ -896,6 +926,14 @@ async function runTurnBody(
     if (won) sendClaimed = true;
     return won;
   };
+  // The claim for the closing line of a transfer this turn completed, asked only once it landed.
+  // Once the conversation is a person's no later turn speaks for the burst, so a claim lost to the
+  // silence the hand-over caused (a gate exit's dispensal, a mark moved past it) is asked again past
+  // it. Another turn's claim still refuses it. See docs/graph.md, "The reply claim".
+  const claimTransferLine = async (): Promise<boolean> => {
+    if (await claimBeforeSend()) return true;
+    return (await params.claimForTransfer?.()) ?? false;
+  };
   // Applied before anything reads the config, so the model, the output guardrail and the
   // audited row all see the same prompt.
   const { tenantId, instanceId, conversationId, agentBotId, threadId, text } =
@@ -943,6 +981,7 @@ async function runTurnBody(
     threadId,
     base,
     fullDetail: loaded.fullDetail,
+    fullDetailRetentionDays: loaded.fullDetailRetentionDays,
   };
   if (loaded.otherInboxesReport) {
     emitFlowEvent(flow, otherInboxesFlowEvent(loaded.otherInboxesReport));
@@ -1155,7 +1194,14 @@ async function runTurnBody(
         return "handed";
       },
     },
-    { buildNativeTools, mcp: params.deps?.mcp, flow },
+    {
+      buildNativeTools,
+      mcp: params.deps?.mcp,
+      flow,
+      makeModel: params.deps?.makeModel,
+      persistUsage: params.deps?.persistUsage,
+      signal: params.signal,
+    },
   );
 
   // Whether an unexplained silence was asked once more, for the warn that still fires when
@@ -1171,7 +1217,42 @@ async function runTurnBody(
   let fallbackAnswered = false;
   // The model that answered once the fallback took the turn, for the stage's closing line.
   let answeredBy: { provider: string; model: string } | null = null;
+  // What this turn survives, for the turn-errors message the closing block posts.
+  const turnErrors = new TurnErrors();
+  const telemetry = modelTelemetry(flow, loaded.mc.provider);
+  // The factual-grounding check, asked by the graph on the answer that would end the turn. A
+  // `template` or `handoff` trip waits in `pending()` for the output gate below.
+  const grounding = buildGroundingGate({
+    cfg: loaded.guardrails,
+    reviewer: loaded.groundingReviewer,
+    reference: loaded.groundingReference,
+    flow,
+    logValues: loaded.logToolValues,
+    announce: async (r) => {
+      turnErrors.guardrail(r);
+      await chatwootNoteSink(client, conversationId)(r);
+    },
+    clock: { now: loaded.promptOpts.now, timezone: loaded.timezone },
+    makeModel: params.deps?.makeModel,
+    signal: params.signal,
+    persistUsage: params.deps?.persistUsage,
+    langfuseCfg: loaded.langfuseCfg,
+  });
   const graph = await buildModelAndGraph(loaded, tools, {
+    // A completed transfer answers the turn (or silences it) and the model's text is dropped,
+    // so nothing is reviewed after one: no bill, no rewrite, no note about a reply nobody reads.
+    reviewReply: grounding
+      ? (turn, reply) =>
+          handoffState.completed
+            ? Promise.resolve(null)
+            : grounding.review(turn, reply)
+      : undefined,
+    revisionPlan: grounding?.revisionPlan,
+    onReplyRevised: grounding?.revised,
+    // The recovery's own condition below, minus the empty final answer the graph checks itself.
+    recoversReply: () =>
+      !handoffState.completed &&
+      !turnDeliveredToCustomer(turnState, handoffState),
     standingNotices,
     // NOTE: Asked by the graph when the silence retry would run. A completed transfer or something
     // already delivered is not a silence: the same facts `silenceIsUnexplained` reads at the end.
@@ -1194,15 +1275,20 @@ async function runTurnBody(
     // world, and an unreadable mark is not a withdrawal. See docs/graph.md, "The tool boundary,
     // when the turn was called off".
     stillWanted: stillWantedFence,
-    ...modelTelemetry(flow, loaded.mc.provider),
+    ...telemetry,
     // NOTE: To the graph's model call and tool boundary, never to `graph.invoke` (see
     // BuildAgentGraphParams.signal).
     signal: params.signal,
+    onModelRetry: (info) => {
+      telemetry.onModelRetry?.(info);
+      turnErrors.modelRetried();
+    },
     // NOTE: the shared telemetry, plus the turn's own record of which model answered.
     onModelFallback: (info) => {
       fallbackAnswered = true;
       answeredBy = { provider: info.provider, model: info.model };
-      modelTelemetry(flow, loaded.mc.provider).onModelFallback?.(info);
+      telemetry.onModelFallback?.(info);
+      turnErrors.fallbackAnswered(info);
     },
   });
   const callbacks = buildCallbacks(loaded, {
@@ -1253,7 +1339,10 @@ async function runTurnBody(
     cfg: loaded.guardrails,
     apiKey: loaded.guardrailsApiKey,
     credentialBaseUrl: loaded.guardrailsCredentialBaseUrl,
-    announce: chatwootNoteSink(client, conversationId),
+    announce: async (r) => {
+      turnErrors.guardrail(r);
+      await chatwootNoteSink(client, conversationId)(r);
+    },
     flow,
     systemPrompt: loaded.systemPrompt,
     logValues: loaded.logToolValues,
@@ -1293,7 +1382,10 @@ async function runTurnBody(
     secretMissing: loaded.guardrailsExternalSecretMissing,
     logValues: loaded.logToolValues,
     flow,
-    announce: chatwootNoteSink(client, conversationId),
+    announce: async (r) => {
+      turnErrors.guardrail(r);
+      await chatwootNoteSink(client, conversationId)(r);
+    },
     deps: params.deps?.externalCheck,
   });
   // The transfer a guardrail `handoff` verdict asks for, gated after the judge's model call:
@@ -1434,6 +1526,7 @@ async function runTurnBody(
     voiceReply: boolean | null,
     // NOTE: False when the text is the operator's (a guardrail's template or hand-over message).
     modelText = true,
+    claim: () => Promise<boolean> = claimBeforeSend,
   ): Promise<ReplyDelivery | "stale" | "superseded"> => {
     const asked = shouldReplyWithAudio(
       loaded.ttsConfig.mode,
@@ -1488,7 +1581,7 @@ async function runTurnBody(
         // NOTE: Asked again after the normalizer's model call and the synthesis.
         if (await writeCalledOff()) return "stale";
         if (tts) {
-          if (!(await claimBeforeSend())) return "superseded";
+          if (!(await claim())) return "superseded";
           // One reply: the voice note and the text that follows it share the key.
           const replyKey = crypto.randomUUID();
           const sent = await client.sendAudioMessage(
@@ -1570,7 +1663,7 @@ async function runTurnBody(
       : null;
     // NOTE: Asked again for the text path, reached directly or after a failed TTS attempt.
     if (await writeCalledOff()) return "stale";
-    if (!(await claimBeforeSend())) return "superseded";
+    if (!(await claim())) return "superseded";
     const balloons = await deliverReply(
       client,
       conversationId,
@@ -1667,6 +1760,7 @@ async function runTurnBody(
         screened,
         await currentVoiceReply(),
         !byOperator,
+        claimTransferLine,
       );
       // NOTE: This line leaves before the later gates, so a called-off run stops here; the transfer
       // stays done. A partial send is not raised (the delivery is best-effort), and "superseded"
@@ -1722,6 +1816,9 @@ async function runTurnBody(
   // The hand-back note was owed but an older invoke was reading the channel, so it rides in
   // this turn's own invoke input: the durable write waits, the correction does not.
   let handbackDeferred = false;
+  // A turn that throws is retried or lost, and a lost one writes the failure note: neither says
+  // anything here.
+  let turnThrew = false;
   try {
     // NOTE: Attendance boundary. A new conversation on this thread is claimed inside the `ingest:`
     // section ingestion also takes: the divider is written as its own message and the marker
@@ -2063,7 +2160,7 @@ async function runTurnBody(
           return "empty";
         }
         if (inReply === null) return "blocked";
-        if (!(await claimBeforeSend())) return "superseded";
+        if (!(await claimTransferLine())) return "superseded";
         await client.sendMessage(conversationId, inReply);
         deliveredBalloons = 1;
         return "posted";
@@ -2180,6 +2277,8 @@ async function runTurnBody(
         // NOTE: The resolved prompt of this turn is audited, since it is where the contact's data
         // entered (./prompt-audit.ts).
         detail: { systemPrompt: loaded.systemPromptAudit },
+        // NOTE: Whole, beside the cut copy above, when the agent keeps full turn detail.
+        full: { kind: "system_prompt", text: loaded.systemPromptAudit },
         labelsOf: () => answeredBy,
         ...(params.afterThrow
           ? {
@@ -2275,6 +2374,22 @@ async function runTurnBody(
         detail: { silenceRetry: outcome },
       });
     }
+    const thinkingDropped = thinkingDroppedThisTurn(
+      result.messages as BaseMessage[],
+    );
+    if (thinkingDropped > 0)
+      emitFlowEvent(flow, {
+        stage: "generate",
+        status: "ok",
+        detail: { thinkingDropped },
+      });
+    const hiddenNotes = hiddenNotesThisTurn(result.messages as BaseMessage[]);
+    if (hiddenNotes.length > 0)
+      emitFlowEvent(flow, {
+        stage: "generate",
+        status: "ok",
+        detail: hiddenNotesDetail(hiddenNotes, loaded.logToolValues),
+      });
     const inertTools = inertToolsFor(loaded);
     // Whether a refusal leaves the next turn a note about acts the customer was not told of. A
     // completed transfer spoke to the customer itself and leaves the conversation with a person.
@@ -2474,9 +2589,19 @@ async function runTurnBody(
         ),
       );
       const screened = [reply, ...modelWritten].filter(Boolean).join("\n");
-      const outGuard = screened ? await runGuardrail("output", screened) : null;
+      // A factual-grounding trip under `template` or `handoff` (or a revise that wrote nothing)
+      // decides the reply in place of the screening, unless a transfer completed, with its own line
+      // or with none: the conversation is a person's now, and nothing of the model's goes out.
+      const groundingTrip = handoffState.completed
+        ? null
+        : grounding?.pending();
+      const outGuard =
+        groundingTrip ??
+        (screened ? await runGuardrail("output", screened) : null);
       // Whether what goes out below is the operator's text standing in for the reply.
       let replyByOperator = false;
+      // The claim the reply's send takes: the transfer's own after a hand-over verdict.
+      let replyClaim = claimBeforeSend;
       // NOTE: `postBlocked` answered before this model call, and the suppressed branch returns
       // "blocked" without a later ask.
       if (await writeCalledOff()) return refused(standDown());
@@ -2505,6 +2630,7 @@ async function runTurnBody(
             return refused("empty");
           }
           reply = replacement ?? "";
+          replyClaim = claimTransferLine;
         } else {
           if (replacement === null) return refused("blocked");
           reply = replacement;
@@ -2737,6 +2863,7 @@ async function runTurnBody(
         reply,
         recheck.voiceReply,
         !replyByOperator,
+        replyClaim,
       );
       // NOTE: Another turn holds the claim; the memoized gate means no attachment went out either.
       if (delivered === "superseded") return refused("superseded");
@@ -2840,6 +2967,9 @@ async function runTurnBody(
     // holds, and the `finally` clears it before the queued rollback runs. The call still takes its
     // place in the `ingest:` queue now, before the durable claim is released.
     return ended.undo ? rollBack(ended.outcome) : ended.outcome;
+  } catch (err) {
+    turnThrew = true;
+    throw err;
   } finally {
     clearTurnInFlight(threadId);
     // NOTE: Before the durable claim is released: the next turn on this thread waits on it, and its
@@ -2925,6 +3055,30 @@ async function runTurnBody(
     // The closing line of a turn that reached a model or sent something: its duration and sent ids,
     // for the conversation screen. When the silence tool asked, it also carries what actually went
     // out: a lone `skip_reply` does not end the turn, so its own stamp can precede a delivered line.
+    // NOTE: On every way out, since a tool that ran acted whether or not the reply went out, and
+    // after the reply, so the note reads below it.
+    if (loaded.toolsUsedNote !== "off")
+      await postToolsUsedNote({
+        client,
+        conversationId,
+        format: loaded.toolsUsedNote,
+        called: toolLogger.calledTools(),
+        flow,
+      });
+    if (
+      loaded.turnErrors !== "off" &&
+      !turnThrew &&
+      // NOTE: These two throw at the end of this block, so the turn does not return either.
+      !handoffFailed &&
+      !turnLimitHandoffFailed
+    )
+      await postTurnErrors({
+        client,
+        conversationId,
+        format: loaded.turnErrors,
+        items: turnErrors.items(toolLogger.failedTools()),
+        flow,
+      });
     const sentMessageIds = recorded.sentIds();
     if (reachedModel || sentMessageIds.length > 0)
       emitFlowEvent(flow, {

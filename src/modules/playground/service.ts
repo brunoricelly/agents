@@ -7,12 +7,20 @@ import type { PrismaClient } from "@/../generated/prisma/client";
 import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
 import config from "@/config";
+import {
+  hiddenNotesDetail,
+  hiddenNotesThisTurn,
+} from "@/graph/anthropic-progress-notes";
 import { getCheckpointer } from "@/graph/checkpointer";
 import {
   buildDetachedToolset,
   loadDetachedConfig,
 } from "@/graph/detached-turn";
-import { lastAssistantText, recursionLimitFor } from "@/graph/graph";
+import {
+  lastAssistantText,
+  type RevisionPlan,
+  recursionLimitFor,
+} from "@/graph/graph";
 import { playgroundNudgeMarker, sentAtStamp } from "@/graph/markers";
 import type { FallbackFailedInfo, ModelRetryInfo } from "@/graph/model-limit";
 import type { ResolvedModelConfig } from "@/graph/models";
@@ -51,7 +59,7 @@ import {
   type McpLoadDeps,
   type McpServerMeta,
 } from "@/graph/tools/mcp";
-import { logSchemaRefusals } from "@/graph/tools/refusal-log";
+import { isReadOnlyTool, markReadOnly } from "@/graph/tools/reads";
 import type { ReplyChoice } from "@/graph/tools/reply-as-text";
 import { normalizeToolName } from "@/graph/tools/toolName";
 import {
@@ -94,11 +102,13 @@ import {
 } from "@/modules/guardrails/external";
 import {
   buildGuardrailGate,
+  type GuardrailDecision,
   type GuardrailGate,
   guardrailTripped,
   screenedByOperator,
   screenedText,
 } from "@/modules/guardrails/gate";
+import { buildGroundingGate } from "@/modules/guardrails/grounding-gate";
 import { readMonitoringConfig } from "@/modules/observe/settings";
 import { attachSignature, signatureFor } from "@/modules/signature/service";
 import { assertPlaygroundSpendCeiling } from "@/modules/spend-ceiling/service";
@@ -337,8 +347,9 @@ export function toPlaygroundInvokeError(e: unknown): AppError {
 }
 
 // Replaces a tool's execution with an operator-supplied canned result, keeping its model-facing
-// name/description/schema. Applied AFTER the toolset is built, over ANY tool (native/HTTP/MCP/KB), so
-// the agent's behavior can be tested deterministically without a real call. Exported for tests.
+// name/description/schema. Applied over the assembled toolset, ANY tool (native/HTTP/MCP/KB), and
+// before the precondition wrapper, so the agent's behavior can be tested deterministically without a
+// real call and the tool's rules still refuse the canned result. Exported for tests.
 export function applyToolMocks(
   tools: StructuredToolInterface[],
   mocks: Record<string, string> | undefined,
@@ -353,15 +364,17 @@ export function applyToolMocks(
   // other source, so no operator tool is ever bound under it.
   for (const n of protocol) names.delete(n);
   if (names.size === 0) return tools;
-  return tools.map((tl) =>
-    names.has(tl.name)
-      ? tool(async () => mocks?.[tl.name] ?? "", {
-          name: tl.name,
-          description: tl.description,
-          schema: tl.schema,
-        })
-      : tl,
-  );
+  return tools.map((tl) => {
+    if (!names.has(tl.name)) return tl;
+    const mocked = tool(async () => mocks?.[tl.name] ?? "", {
+      name: tl.name,
+      description: tl.description,
+      schema: tl.schema,
+    });
+    // A mocked source keeps whether the factual-grounding rewrite may call it, as it would in
+    // production; the mock never makes a tool that writes read-only.
+    return isReadOnlyTool(tl) ? markReadOnly(mocked) : mocked;
+  });
 }
 
 // The playground's agent config: a detached turn's, which can also leave the chat model unbuilt (a
@@ -442,6 +455,10 @@ async function buildPlaygroundGraph(params: {
   // nudge, is not offered reply_as_text.
   spokenNotice?: () => string | null;
   replyChoice?: ReplyChoice;
+  // The factual-grounding review, built by the caller from the config it resolved.
+  reviewReply?: (turn: BaseMessage[], reply: string) => Promise<string | null>;
+  revisionPlan?: () => RevisionPlan | null;
+  onReplyRevised?: (text: string) => void;
 }) {
   const { ctx, agentId, threadId, base } = params;
   const tenantId = ctx.tenantId as bigint;
@@ -454,30 +471,27 @@ async function buildPlaygroundGraph(params: {
       base,
       overrides: params.overrides,
     }));
-  const rawTools = await buildDetachedToolset(loaded, {
+  const toolMocks = params.overrides?.toolMocks;
+  // Which names are OURS in this turn's toolset rather than the operator's — the question every rule
+  // below asks, and the one a name alone cannot answer.
+  const protocol = inertToolsFor(loaded);
+  // The mocks go in INSIDE the toolset build, before the precondition wrapper: a canned result is
+  // still refused by the operator's rules on that tool, as the real call would be. The schema-refusal
+  // wrapper `buildToolset` puts on last therefore covers the mocked tools too.
+  const mocked = await buildDetachedToolset(loaded, {
     ctx,
     threadId,
     base,
     mcp: params.deps?.mcp,
     flow: params.flow,
+    makeModel: params.deps?.makeModel,
+    replaceTools: (assembled) => applyToolMocks(assembled, toolMocks, protocol),
     replyChoice: params.replyChoice,
     natives: PLAYGROUND_NATIVES,
     // NOTE: simulated, so the operator sees the agent choose a document, which is what they came to see.
     documents: "simulated",
     proactive: params.silenceProtocol,
   });
-  const toolMocks = params.overrides?.toolMocks;
-  // Which names are OURS in this turn's toolset rather than the operator's — the question every rule
-  // below asks, and the one a name alone cannot answer.
-  const protocol = inertToolsFor(loaded);
-  // Wrapped again after the swap: `applyToolMocks` replaces a mocked tool with a fresh `tool()`,
-  // losing the wrapper that records schema refusals. Wrapping is idempotent, so unmocked tools keep
-  // the single wrapper `buildToolset` gave them.
-  const mocked = logSchemaRefusals(
-    applyToolMocks(rawTools, toolMocks, protocol),
-    params.flow,
-    loaded.logToolValues,
-  );
   const tools = params.silenceProtocol
     ? // Same rule production applies, on the same list: a toolset that is nothing but the protocol
       // tool belongs to an agent that is tool-less in practice, and binding it here would simulate a
@@ -511,6 +525,9 @@ async function buildPlaygroundGraph(params: {
     onModelFallbackFailed: params.onModelFallbackFailed,
     onModelFallbackUnavailable: params.onModelFallbackUnavailable,
     onHistoryTrim: params.onHistoryTrim,
+    reviewReply: params.reviewReply,
+    revisionPlan: params.revisionPlan,
+    onReplyRevised: params.onReplyRevised,
   });
   // Tag usage as playground so it never pollutes the real dashboard figures (the dashboard
   // defaults to source="inbox"). inboxId is null here (no mirror conversation).
@@ -946,6 +963,25 @@ async function runPlaygroundTurnOnce(
   // The model that answered once the fallback took the turn, for the stage's closing line.
   let answeredBy: { provider: string; model: string } | null = null;
 
+  // The same factual-grounding check the inbox runs; its rows land in the trace after the graph's.
+  const grounding = screensThisTurn(params)
+    ? buildGroundingGate({
+        cfg: loadedConfig.guardrails,
+        reviewer: loadedConfig.groundingReviewer,
+        reference: loadedConfig.groundingReference,
+        flow,
+        logValues: loadedConfig.logToolValues,
+        announce: (r) => {
+          gTrace.push(traceGuardrail(r));
+        },
+        clock: {
+          now: loadedConfig.promptOpts.now,
+          timezone: loadedConfig.timezone,
+        },
+        makeModel: params.deps?.makeModel,
+        langfuseCfg: loadedConfig.langfuseCfg,
+      })
+    : null;
   const { graph, callbacks, loaded, tools, traceLabels } =
     await buildPlaygroundGraph({
       ctx,
@@ -957,6 +993,9 @@ async function runPlaygroundTurnOnce(
       turnId,
       flow,
       loaded: loadedConfig,
+      reviewReply: grounding?.review,
+      revisionPlan: grounding?.revisionPlan,
+      onReplyRevised: grounding?.revised,
       spokenNotice: () =>
         spokenNoticeFor(
           loadedConfig.ttsConfig,
@@ -1146,6 +1185,13 @@ async function runPlaygroundTurnOnce(
   // Same sentinel rule as the inbox's reactive path, so a reproduced silence token is not rendered.
   const draftedTurn = customerFacingReply(lastAssistantText(result.messages));
   const raw = draftedTurn.text;
+  const hiddenNotes = hiddenNotesThisTurn(result.messages as BaseMessage[]);
+  if (hiddenNotes.length > 0)
+    emitFlowEvent(flow, {
+      stage: "generate",
+      status: "ok",
+      detail: hiddenNotesDetail(hiddenNotes, loaded.logToolValues),
+    });
   // NOTE: the token must not stay in the THREAD either: the session is multi-turn on one thread and
   // the next turn would imitate it (runtime.ts rolls back the same way). Inline, since the playground
   // holds no claim on the thread. The TRACE keeps the raw token deliberately: it shows what the model
@@ -1180,9 +1226,14 @@ async function runPlaygroundTurnOnce(
       );
     }
   }
-  const outGuard = raw
-    ? await screen("output", raw)
-    : { kind: "not-run" as const };
+  // A grounding decision stands even with no text: a revise that came back empty is what sets it.
+  // Hand-overs are simulated here, so there is no transfer for it to yield to.
+  const groundingTrip = grounding?.pending() ?? null;
+  const outGuard: GuardrailDecision = groundingTrip
+    ? groundingTrip
+    : raw
+      ? await screen("output", raw)
+      : { kind: "not-run" as const };
   let reply = screenedText(outGuard, raw) ?? "";
   // The operator's endpoint, as the inbox asks it: after the built-in screening, on what would go
   // out, unless that is already the operator's own text. Its line lands in the trace.

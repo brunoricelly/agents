@@ -708,6 +708,7 @@ async function provisionRuntimeRole(
         `runtime role "${role}" is ${attrs}, which makes RLS a no-op, and this administrative ` +
           `role cannot take that away (${message(err)}). Run as a superuser: ` +
           `ALTER ROLE "${role}" NOSUPERUSER NOBYPASSRLS;`,
+        { cause: err },
       );
     }
   } else if (plan === "syncPassword") {
@@ -749,6 +750,17 @@ export async function provisionDatabase(
   const ident = `"${role}"`;
   // NOTE: superuser-only to install, and a permitted no-op once present.
   await client.query("CREATE EXTENSION IF NOT EXISTS vector");
+  // The database screen's query statistics (docs/logs.md, "Database"). Creating it works whether or
+  // not the server preloads the library; reading it does not, and the screen says so. Never fatal:
+  // a managed server that refuses it only loses that section.
+  await client.query(`
+    DO $$
+    BEGIN
+      CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE NOTICE 'pg_stat_statements not installed: %', SQLERRM;
+    END $$;
+  `);
 
   await client.query("SELECT set_config('fazerai.app_role', $1, false)", [
     role,
@@ -829,6 +841,21 @@ export async function provisionDatabase(
     END $$;
   `);
 
+  // NOTE: pg_stat_statements shows a statement's text only to the role that ran it, and the
+  // cross-tenant path runs as the fleet role: without this the database screen would list those
+  // statements as "<insufficient privilege>". A predefined role that reads statistics views, with
+  // no write and no RLS reach (it is neither superuser nor BYPASSRLS, so the boot guard accepts it).
+  // Best-effort: granting a predefined role needs ADMIN over it, which a non-superuser administrator
+  // may not hold, and the screen still works without it, only with those texts hidden.
+  try {
+    await client.query(`GRANT pg_read_all_stats TO ${ident}`);
+  } catch (err) {
+    console.warn(
+      `db-bootstrap: could not grant pg_read_all_stats to runtime role "${role}" (${message(err)}); ` +
+        "the database screen shows the fleet role's statements as <insufficient privilege>",
+    );
+  }
+
   // NOTE: ALTER DEFAULT PRIVILEGES is scoped to the role running it, which is the one that runs
   // migrations, so future migration tables get these grants.
   await client.query(`GRANT USAGE ON SCHEMA public TO ${ident}`);
@@ -878,7 +905,11 @@ export async function provisionDatabase(
   );
 }
 
-async function main() {
+// One provisioning pass. Run on its own (`bun db:bootstrap`) it fails at the first refused connection;
+// the image's boot runs it through scripts/db-boot.ts, which waits for a database that is not up yet.
+export async function bootstrap(
+  opts: { connectTimeoutMs?: number } = {},
+): Promise<void> {
   const migrationUrl = process.env.MIGRATION_DATABASE_URL;
   const appUrl = process.env.DATABASE_URL;
   if (!migrationUrl) {
@@ -890,7 +921,14 @@ async function main() {
 
   const { role, password } = parseAppRole(substitutePort(appUrl));
 
-  const client = new Client({ connectionString: substitutePort(migrationUrl) });
+  const client = new Client({
+    connectionString: substitutePort(migrationUrl),
+    connectionTimeoutMillis: opts.connectTimeoutMs ?? 10_000,
+  });
+  // NOTE: a connection the server drops between two statements is an `error` event, which unheard
+  // ends the process; the next statement fails instead, and the boot's wait reads it as a lost
+  // connection (scripts/db-boot.ts).
+  client.on("error", () => {});
   await client.connect();
   try {
     await provisionDatabase(client, role, password);
@@ -900,7 +938,7 @@ async function main() {
 }
 
 if (import.meta.main) {
-  main().catch((err) => {
+  bootstrap().catch((err) => {
     console.error(
       "db-bootstrap failed:",
       err instanceof Error ? err.message : err,

@@ -16,6 +16,7 @@ import {
 } from "@/lib/errors";
 import { withEntityLock } from "@/lib/locks";
 import { assertUsableCount, badQueryParam } from "@/lib/query-param";
+import { DEPTH_MARKER, MAX_ARRAY, TRUNCATED } from "@/lib/redact";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { type AgentMode, normalizeAgentMode } from "@/modules/agents/mode";
 import { isTestSilenced } from "@/modules/agents/test-mode";
@@ -24,6 +25,7 @@ import {
   drillDownPageIds,
 } from "@/modules/analytics/drilldown";
 import { loadAppointmentContext } from "@/modules/appointments/context";
+import { threadRemindersSql } from "@/modules/appointments/reminder-keys";
 import {
   exceptionInForceAt,
   isOutOfHoursNow,
@@ -37,6 +39,7 @@ import {
   attachmentFetchTarget,
   ChatwootApiError,
   type ChatwootClient,
+  ChatwootStatusConflictError,
   chatwootLinkBase,
 } from "@/modules/chatwoot/client";
 import { consoleWriteMark } from "@/modules/chatwoot/console-write-order";
@@ -65,6 +68,13 @@ import {
   getConversationUsage,
 } from "@/modules/conversations/usage";
 import { readDebugModes } from "@/modules/flowlog/debug-mode";
+import {
+  type FullOutputStatus,
+  fullOutputStatus,
+  OUTPUT_CUT_KEY,
+  readFullDetails,
+  readFullDetailText,
+} from "@/modules/flowlog/full-detail";
 import { appointmentPauseApplies } from "@/modules/followups/appointment-pause";
 import {
   isFollowUpLive,
@@ -560,6 +570,39 @@ export interface ConversationDetail {
   usage: ConversationUsage;
 }
 
+// Whether a tool line's logged `output` is the whole result. A line written since the full detail
+// exists says so itself (`outputCut`, decided while the output was being cut). An older line is read
+// by its shape: a cut string ends in the log's marker AND is shorter than the result it came from
+// (`resultSize`, measured before the cut), since a tool may cut its own response with the same marker
+// (an HTTP tool's `resultMaxChars`), and that text is whole as far as the model is concerned. A
+// structured output (an MCP result's content blocks) is cut when any string in it carries the marker,
+// a list holds exactly MAX_ARRAY items, or a level was collapsed.
+function isCompleteOutput(detail: Record<string, unknown> | null): boolean {
+  const recorded = detail?.[OUTPUT_CUT_KEY];
+  if (typeof recorded === "boolean") return !recorded;
+  const output = detail?.output;
+  if (output != null && typeof output === "object") {
+    return !looksCut(output, 0);
+  }
+  if (typeof output !== "string" || !output.endsWith(TRUNCATED)) return true;
+  const chars = (detail?.resultSize as { chars?: unknown } | null)?.chars;
+  // A result the tool cut itself is stored as it came, so it is exactly as long as what was logged.
+  // With no size recorded (lines older than `resultSize`), the marker is the only evidence there is.
+  if (typeof chars !== "number") return false;
+  if (chars === output.length) return true;
+  return chars <= output.length - TRUNCATED.length;
+}
+
+function looksCut(value: unknown, depth: number): boolean {
+  if (typeof value === "string") {
+    return value.endsWith(TRUNCATED) || value === DEPTH_MARKER;
+  }
+  if (value == null || typeof value !== "object" || depth > 16) return false;
+  const items = Array.isArray(value) ? value : Object.values(value);
+  if (Array.isArray(value) && value.length >= MAX_ARRAY) return true;
+  return items.some((v) => looksCut(v, depth + 1));
+}
+
 // How many decision ticks the trail carries, newest first, on top of the 60 tool and proactive rows.
 export const DECISION_TRAIL_CAP = 60;
 
@@ -604,6 +647,20 @@ export interface ConversationTrailEntry {
   // string (the result text the model saw).
   args: unknown;
   output: string | null;
+  // tool → whether `output` is the WHOLE result (true) or the log's cut copy of a longer one (false).
+  // null on every other row. A cut copy ends in `…[truncated]`, which no client should have to parse.
+  outputComplete: boolean | null;
+  // tool → the length of the whole result when the agent keeps full turn detail and it has not
+  // expired (docs/logs.md "Full turn detail"); null otherwise, `fullOutputStatus` saying why. The text
+  // itself is fetched per line (`getConversationToolResult`), so the trail stays small.
+  fullOutputChars: number | null;
+  // tool → true when the kept text itself stopped at its ceiling (FULL_DETAIL_MAX_CHARS) because the
+  // result was longer still. null when nothing is kept.
+  fullOutputCut: boolean | null;
+  // tool → `kept` (the whole result can be fetched), `gone` (it was kept and has expired), `not_kept`
+  // (the agent was not keeping full detail, or not logging tool values, when the call ran). null on
+  // every other row.
+  fullOutputStatus: FullOutputStatus | null;
   // tool → the sanitized error message when the tool FAILED (status "error"), so the operator sees WHY
   // it failed inline instead of just a ✗. null on success and for follow-up/reminder rows.
   errorMessage: string | null;
@@ -1084,6 +1141,43 @@ async function mirrorConsoleWrite(
 }
 
 // Metadata only — fast scoped DB read, NO network. The UI renders the shell from this immediately.
+export interface ConversationToolResult {
+  status: FullOutputStatus;
+  // The whole result the model received, when kept and not expired; null otherwise.
+  text: string | null;
+  // The kept text stopped at its ceiling (FULL_DETAIL_MAX_CHARS). null when there is no text.
+  cut: boolean | null;
+}
+
+// One tool call's kept whole result, for the conversation page's toggle. 404 for a line that is not
+// a tool call of this conversation in this tenant, rather than an answer about someone else's line.
+export async function getConversationToolResult(
+  ctx: TenantContext,
+  conversationId: bigint,
+  lineId: bigint,
+  base: PrismaClient = basePrisma,
+): Promise<ConversationToolResult> {
+  await loadConvRef(ctx, conversationId, base);
+  return runScopedOn(base, ctx, async (db) => {
+    const line = await db.executionLog.findFirst({
+      where: { id: lineId, conversationId, stage: "tool" },
+      select: { detail: true },
+    });
+    if (!line) {
+      throw new NotFoundError("tool call not found", "errors.toolCallNotFound");
+    }
+    const kept = await readFullDetailText(db, lineId);
+    return {
+      status: fullOutputStatus(
+        (line.detail ?? null) as Record<string, unknown> | null,
+        kept !== null,
+      ),
+      text: kept?.text ?? null,
+      cut: kept ? kept.clipped : null,
+    };
+  });
+}
+
 export async function getConversationDetail(
   ctx: TenantContext,
   id: bigint,
@@ -1544,6 +1638,13 @@ export async function getConversationDetail(
     );
     for (const f of found) instanceNames.set(String(f.id), f.name);
   }
+  // The kept full results of the tool lines above, in one read.
+  const fullTexts = await runScopedOn(base, ctx, (db) =>
+    readFullDetails(
+      db,
+      trailRows.filter((r) => r.stage === "tool").map((r) => r.id),
+    ),
+  );
   const trail: ConversationTrailEntry[] = [];
   for (const r of trailRows) {
     const detail = (r.detail ?? null) as Record<string, unknown> | null;
@@ -1552,6 +1653,13 @@ export async function getConversationDetail(
     if (r.stage === "tool" && detail?.failedCalls !== undefined) continue;
     if (r.stage === "tool") {
       const rawOutput = detail?.output;
+      const output =
+        typeof rawOutput === "string"
+          ? rawOutput
+          : rawOutput != null
+            ? JSON.stringify(rawOutput)
+            : null;
+      const kept = fullTexts.get(String(r.id));
       trail.push({
         id: String(r.id),
         turnId: r.turnId,
@@ -1561,12 +1669,11 @@ export async function getConversationDetail(
         durationMs: r.durationMs,
         step: null,
         args: detail?.args ?? null,
-        output:
-          typeof rawOutput === "string"
-            ? rawOutput
-            : rawOutput != null
-              ? JSON.stringify(rawOutput)
-              : null,
+        output,
+        outputComplete: isCompleteOutput(detail),
+        fullOutputChars: kept?.chars ?? null,
+        fullOutputCut: kept ? kept.clipped : null,
+        fullOutputStatus: fullOutputStatus(detail, kept !== undefined),
         // The turn's answer, but only on a row that ASKED the question. The stamp is written by the
         // silence tool's line and by no other, so a row without one keeps null: the fact is about
         // the turn, and the claim is the silence marker's alone to make.
@@ -1614,6 +1721,10 @@ export async function getConversationDetail(
         step: typeof detail.step === "number" ? detail.step : null,
         args: null,
         output: null,
+        outputComplete: null,
+        fullOutputChars: null,
+        fullOutputCut: null,
+        fullOutputStatus: null,
         errorMessage: null,
         turnDelivered: null,
         decision: null,
@@ -1691,6 +1802,10 @@ export async function getConversationDetail(
       step: null,
       args: null,
       output: null,
+      outputComplete: null,
+      fullOutputChars: null,
+      fullOutputCut: null,
+      fullOutputStatus: null,
       errorMessage: null,
       originRecorded: null,
       messageId: null,
@@ -1716,16 +1831,9 @@ export async function getConversationDetail(
   // Pending appointment reminders for this conversation's thread (soonest first). Exact times — these
   // are armed scheduler jobs, not estimates. Read under the same tenant scope as the trail.
   const reminderRows = await runScopedOn(base, ctx, (db) =>
-    db.schedulerJob.findMany({
-      where: {
-        kind: "APPOINTMENT_REMINDER",
-        status: "PENDING",
-        payload: { path: ["threadId"], equals: conv.threadId },
-      },
-      orderBy: { runAt: "asc" },
-      take: 20,
-      select: { runAt: true, payload: true },
-    }),
+    db.$queryRaw<{ runAt: Date; payload: unknown }[]>(
+      threadRemindersSql(tenantId, conv.threadId),
+    ),
   );
   const appointmentReminders = reminderRows.map((r) => {
     const p = (r.payload ?? {}) as Record<string, unknown>;
@@ -2327,6 +2435,11 @@ export interface ReturnToAgentHolder {
   assigneeId: number | null;
 }
 
+export interface AutomaticHandBack {
+  status: string;
+  stillValid?: () => Promise<boolean>;
+}
+
 export async function returnConversationToAgent(
   ctx: TenantContext,
   id: bigint,
@@ -2336,7 +2449,14 @@ export async function returnConversationToAgent(
   // decides first, and somebody else can arrive in between). Reading the baseline here would adopt
   // the newcomer. The console and MCP omit it; omitting it can only ever refuse to unassign somebody.
   expectedHolder?: ReturnToAgentHolder,
+  // Set by an AUTOMATIC hand-back (the test-mode park): the status the conversation must still hold,
+  // and the caller's own condition, asked last before the first write. A moved status, a holder other
+  // than the baseline or a false `stillValid` refuses with ChatwootStatusConflictError, and the
+  // status call is conditional on the status. A person's hand-back omits it: returning a resolved
+  // conversation, or pulling one from a colleague's queue, is what they asked for.
+  automatic?: AutomaticHandBack,
 ): Promise<ReturnToAgentOutcome> {
+  const expectedStatus = automatic?.status;
   const tenantId = requireTenant(ctx);
   const conv = await loadConvRef(ctx, id, base);
   // The responder is asked once, late, against the inbox Chatwoot names (a transfer webhook
@@ -2490,6 +2610,11 @@ export async function returnConversationToAgent(
       ? { assigneeType: seen.assigneeType, assigneeId: seen.assigneeId }
       : null;
   let newHolder = holderOtherThan(live);
+  if (
+    expectedStatus !== undefined &&
+    (live === null || live.status !== expectedStatus || newHolder !== null)
+  )
+    throw new ChatwootStatusConflictError(conv.chatwootConversationId);
   const alreadyOurs =
     live !== null &&
     ourAgentBotId !== null &&
@@ -2551,6 +2676,8 @@ export async function returnConversationToAgent(
       "errors.returnResponderChanged",
     );
   }
+  if (automatic?.stillValid && !(await automatic.stillValid()))
+    throw new ChatwootStatusConflictError(conv.chatwootConversationId);
   // ONE WRITE when the bot can take it. The fork's bot assignment removes the person, names the
   // bot and sets `pending` in one locked write, so it replaces the status call rather than following
   // it: two writes would leave a window in which a resolve, or a rebinding of the inbox, lands between
@@ -2584,6 +2711,7 @@ export async function returnConversationToAgent(
     if (!(attempted && handedToBot)) {
       await client.toggleStatus(conv.chatwootConversationId, "pending", {
         asAdmin: true,
+        ...(expectedStatus !== undefined ? { expectedStatus } : {}),
       });
       toggled = true;
       // NOTE: the unassign is decided on a read taken AFTER the status call, so a human who claimed

@@ -1,8 +1,8 @@
-import { clipText, makeStorable } from "@/lib/text";
+import { clipText, makeStorable, OVERFLOW_PROBE_MARGIN } from "@/lib/text";
 
 // Non-throwing secret redaction for human-facing debug surfaces (the agent playground trace and
 // the conversation `lastError`): the REPLACE-and-continue cousin of n8n-export's `assertNoSecrets`,
-// which THROWS as an export backstop. Two layers: values under credential-named KEYS are dropped
+// which THROWS as an export backstop on the same value shapes (`holdsSecretShape`). Two layers: values under credential-named KEYS are dropped
 // wholesale, and secret-shaped VALUE substrings are scrubbed in place. The playground trace never
 // carries a RESOLVED credential (those go only into request headers), so this is defense-in-depth.
 
@@ -21,24 +21,179 @@ const SECRET_VALUE_PATTERNS: RegExp[] = [
   /\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{16,}\b/g, // GitHub tokens
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, // Slack tokens
   /\bAKIA[0-9A-Z]{16}\b/g, // AWS access key id
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/g, // JWT
-  // NOTE: a JWT HEAD that runs to the end of the scanned window. The other shapes are a prefix plus
-  // a run, so a long enough piece still matches; a cut JWT is missing STRUCTURE (two dots and a last
-  // segment), which no scan margin restores, so it is recognised by its head. Anchored at the end,
-  // where a cut leaves it, so a mid-sentence base64 blob starting with `eyJ` is not redacted. The
-  // complete-token pattern above runs first.
-  /\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)*$/g, // JWT truncated by a cut
+  // A JWT, whole or cut, is not a pattern here: `jwtSpans` finds it in linear time.
 ];
+
+// The same shapes GLUED to the word before them (`textosk-proj-…`), where the patterns above find no
+// boundary. The prefix alone is not enough there (`risk-admin-dashboard_settings_v2` is prose), so a
+// glued candidate is a credential only when its body also looks like one; `isSecret` judges group 1.
+// Every guard asks about the SET of characters, so a candidate starting inside a refused one (which
+// ends at the same place) is refused too, and a refusal skips the whole match: that keeps the pass
+// linear. The rules and the cost argument are in docs/logs.md.
+interface GluedShape {
+  re: RegExp;
+  isSecret: (body: string) => boolean;
+}
+
+const mixedCase = (b: string) =>
+  /[A-Z]/.test(b) && /[a-z]/.test(b) && /\d/.test(b);
+const letterAndDigit = (b: string) => /[A-Za-z]/.test(b) && /\d/.test(b);
+const always = () => true;
+
+// A JWT header is base64url of a JSON object, so it decodes to printable ASCII; an identifier that
+// happens to contain `eyJ` decodes to binary noise. (`eyJ` itself always decodes to `{"`, so the
+// prefix proves nothing and is not checked.) The first 64 characters are 48 bytes, far past chance
+// for noise, and reading no more keeps a retry cheap. Only whole 4-character groups are decoded,
+// because a cut can end the segment anywhere.
+function isJwtHeader(segment: string): boolean {
+  const n = Math.min(segment.length, 64);
+  const whole = segment.slice(0, n - (n % 4));
+  let decoded: string;
+  try {
+    decoded = atob(whole.replace(/-/g, "+").replace(/_/g, "/"));
+  } catch {
+    return false;
+  }
+  return /^[\x20-\x7e]*$/.test(decoded);
+}
+
+const GLUED = "(?<=\\w)";
+const GLUED_SECRET_SHAPES: GluedShape[] = [
+  {
+    re: new RegExp(`${GLUED}sk-([A-Za-z0-9]{16,})\\b`, "g"),
+    isSecret: mixedCase,
+  },
+  {
+    re: new RegExp(
+      `${GLUED}sk-(?:proj|svcacct|admin|None|ant-[a-z]+\\d*)-([A-Za-z0-9_-]{16,})`,
+      "g",
+    ),
+    isSecret: mixedCase,
+  },
+  {
+    re: new RegExp(`${GLUED}sk-or-v1-[0-9a-f]{32,}`, "g"),
+    isSecret: always,
+  },
+  {
+    re: new RegExp(
+      `${GLUED}(?:ghp|gho|ghs|github_pat)_([A-Za-z0-9_]{16,})\\b`,
+      "g",
+    ),
+    isSecret: mixedCase,
+  },
+  {
+    re: new RegExp(
+      `${GLUED}xox[baprs]-(?=[A-Za-z0-9-]{10})\\d+-\\d+-[A-Za-z0-9-]*\\b`,
+      "g",
+    ),
+    isSecret: always,
+  },
+  {
+    re: new RegExp(`${GLUED}AKIA([0-9A-Z]{16})\\b`, "g"),
+    isSecret: letterAndDigit,
+  },
+];
+
+// Where a span to redact is, as [start, end) of the input.
+type Span = [number, number];
+
+// The spans of every glued candidate its shape accepts.
+function gluedSpans(
+  input: string,
+  { re, isSecret }: GluedShape,
+  out: Span[],
+): void {
+  re.lastIndex = 0;
+  for (let m = re.exec(input); m; m = re.exec(input)) {
+    const end = m.index + m[0].length;
+    if (isSecret(m[1] ?? "")) out.push([m.index, end]);
+  }
+}
+
+const isWordCode = (c: number) =>
+  (c >= 48 && c <= 57) ||
+  (c >= 65 && c <= 90) ||
+  (c >= 97 && c <= 122) ||
+  c === 95;
+
+// Where a run of JWT segment characters (`[\w-]`, with `.` too when `dots`) that starts at `from` ends.
+function runEnd(input: string, from: number, dots: boolean): number {
+  let i = from;
+  for (; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    if (!(isWordCode(c) || c === 45 || (dots && c === 46))) break;
+  }
+  return i;
+}
+
+// Every JWT, whole or (with `endIsCut`) cut by the end of the window, at a boundary or glued, in one linear
+// pass over the `eyJ` occurrences. A regex is not linear here: a candidate starts at every `eyJ`
+// behind a `-` or a word character, and a failing JWT pattern rescans the segment from each start,
+// and a cut head's `$` the rest of the text. The rules and the cost argument are in docs/logs.md.
+function jwtSpans(input: string, out: Span[], endIsCut: boolean): void {
+  // The current header segment's end, and whether it opens a whole token ending at `tokenEnd`.
+  let segEnd = -1;
+  let tokenEnd = -1;
+  // Where the run of token characters holding the last cut-head candidate ends.
+  let tokenRunEnd = -1;
+  // The span found last, so a candidate it already covers is not taken again.
+  let coveredUntil = -1;
+  let coveredSeg = -1;
+  for (
+    let i = input.indexOf("eyJ");
+    i !== -1;
+    i = input.indexOf("eyJ", i + 1)
+  ) {
+    if (i >= segEnd) {
+      segEnd = runEnd(input, i, false);
+      tokenEnd = -1;
+      if (input[segEnd] === ".") {
+        const payloadEnd = runEnd(input, segEnd + 1, false);
+        if (payloadEnd - segEnd - 1 >= 10 && input[payloadEnd] === ".") {
+          // The signature ends on a word character, as `[\w-]{6,}\b` does.
+          let sigEnd = runEnd(input, payloadEnd + 1, false);
+          while (sigEnd > payloadEnd + 1 && input[sigEnd - 1] === "-") sigEnd--;
+          if (sigEnd - payloadEnd - 1 >= 6) tokenEnd = sigEnd;
+        }
+      }
+    }
+    // NOTE: Inside a token already taken, a segment that starts at a dot is that token's own payload
+    // or signature, and another start in the same header segment is the same token; a header behind a
+    // `-` or a word character inside a later segment is a token of its own and is still read.
+    if (i < coveredUntil && (input[i - 1] === "." || segEnd === coveredSeg)) {
+      continue;
+    }
+    if (segEnd - i < 13) continue;
+    const glued = i > 0 && isWordCode(input.charCodeAt(i - 1));
+    if (glued && !isJwtHeader(input.slice(i, Math.min(segEnd, i + 64)))) {
+      continue;
+    }
+    if (tokenEnd !== -1) {
+      out.push([i, tokenEnd]);
+      coveredUntil = Math.max(coveredUntil, tokenEnd);
+      coveredSeg = segEnd;
+      continue;
+    }
+    if (i >= tokenRunEnd) tokenRunEnd = runEnd(input, i, true);
+    if (endIsCut && tokenRunEnd === input.length) {
+      out.push([i, input.length]);
+      return;
+    }
+  }
+}
 
 // Object keys whose VALUE is a credential and must be dropped wholesale.
 const SECRET_KEY_RE =
   /(?:access[_-]?token|api[_-]?key|client[_-]?secret|password|authorization|secret|credential)/i;
 
 export const MAX_STRING = 2000;
-const MAX_ARRAY = 50;
+export const MAX_ARRAY = 50;
 const MAX_DEPTH = 6;
 
-const TRUNCATED = "…[truncated]";
+// What a level past MAX_DEPTH is stored as.
+export const DEPTH_MARKER = "‹…›";
+
+export const TRUNCATED = "…[truncated]";
 
 // Truncates a string to `max` chars, appending a visible marker so a reader knows it was cut.
 export function truncate(s: string, max = MAX_STRING): string {
@@ -92,15 +247,53 @@ export function scrubbedClip(
     : scanned;
 }
 
+// Where every secret-shaped value in `input` is, unmerged. `endIsCut` says the end of the input is
+// where a cut left it, which is what lets a JWT be recognised by its head alone.
+function secretSpans(input: string, endIsCut: boolean): Span[] {
+  const spans: Span[] = [];
+  for (const re of SECRET_VALUE_PATTERNS) {
+    for (const m of input.matchAll(re)) {
+      spans.push([m.index, m.index + m[0].length]);
+    }
+  }
+  for (const shape of GLUED_SECRET_SHAPES) gluedSpans(input, shape, spans);
+  jwtSpans(input, spans, endIsCut);
+  return spans;
+}
+
+// Whether a WHOLE value holds a secret-shaped substring, by the same shapes the redaction scrubs:
+// the export backstop (`assertNoSecrets`) refuses on this instead of keeping a copy of its own.
+// A whole value was not cut, so a JWT head at its end is not a token.
+export function holdsSecretShape(value: string): boolean {
+  return secretSpans(value, false).length > 0;
+}
+
 // Scrubs concrete secret-shaped substrings from a string (the VALUE layer). Idempotent.
 //
-// Deliberately NOT exported: one pattern is anchored to the end of its input, so what this is
+// Deliberately NOT exported: the JWT scan reads the end of its input as a cut, so what this is
 // handed has to be a window someone chose on purpose. `scrubbedClip` is that someone, and it is
 // also the only order of repair/scrub/cut that does not leak.
 function redactSecretsInText(input: string): string {
-  let out = input;
-  for (const re of SECRET_VALUE_PATTERNS) out = out.replace(re, REDACTED);
-  return out;
+  // Every pattern is matched against the INPUT and the overlapping spans are merged, rather
+  // than replacing pattern by pattern: in sequence, one pattern takes the inside of another one's
+  // match and leaves the rest under every minimum (a key-shaped run inside a JWT signature would
+  // leave the header and the whole payload readable). Merged, the union goes.
+  const spans = secretSpans(input, true);
+  if (spans.length === 0) return input;
+  spans.sort((x, y) => x[0] - y[0]);
+  let out = "";
+  let from = 0;
+  let [start, end] = spans[0] as Span;
+  for (const [s, e] of spans) {
+    if (s < end) {
+      end = Math.max(end, e);
+      continue;
+    }
+    out += input.slice(from, start) + REDACTED;
+    from = end;
+    [start, end] = [s, e];
+  }
+  return out + input.slice(from, start) + REDACTED + input.slice(end);
 }
 
 // Recursively copies a value with secrets removed: credential-named keys dropped, secret-shaped
@@ -115,6 +308,53 @@ function redactSecretsInText(input: string): string {
 // The placeholder a credential-named key gets, CHARGED like any other value: an object's key count
 // is unbounded here, so a thousand `password`-ish fields would otherwise write a thousand placeholders
 // past an exhausted budget. Emitted whole rather than cut, because half of `‹redacted›` says nothing.
+// `redactSecretsDeep` with none of its size bounds: a credential-named key's value becomes the
+// placeholder and every string is repaired and scrubbed whole, so a structured value about to be kept as
+// text (the full turn detail) is masked like its cut log line without being cut like it. The strings are
+// scrubbed BEFORE serialization because JSON escapes a tab or a newline inside a token, and an escaped
+// separator no longer matches the value patterns.
+export function redactSecretsUnbounded(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") {
+    return scrubbedClip(value, Number.MAX_SAFE_INTEGER, value.length);
+  }
+  if (value == null || typeof value !== "object") return value;
+  // A guard against a cyclic or absurdly deep value, far past anything a tool returns.
+  if (depth > 64) return DEPTH_MARKER;
+  if (Array.isArray(value)) {
+    return value.map((v) => redactSecretsUnbounded(v, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    const key = makeStorable(k);
+    Object.defineProperty(out, key, {
+      value: SECRET_KEY_RE.test(key)
+        ? REDACTED
+        : redactSecretsUnbounded(v, depth + 1),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+// Asked of a walk that wants to know whether it dropped anything: `onCut` runs when a string is
+// shortened, an array loses items past MAX_ARRAY, or a level past MAX_DEPTH is collapsed. With `only`,
+// just the subtree under that top-level key reports, so a caller can ask about one field of a line.
+export interface CutTracker {
+  only?: string;
+  onCut: () => void;
+}
+
+// Whether `scrubbedClip(value, max)` would cut, measured the way it measures (on the repaired text).
+// The probe reads OVERFLOW_PROBE_MARGIN past the cap, not one unit: a probe ending inside a surrogate
+// pair loses that half to `clipText` and would read a cut string as whole.
+export function wouldClip(value: string, max: number): boolean {
+  if (max <= 0) return value.length > 0;
+  const probe = sourceFor(value, max + OVERFLOW_PROBE_MARGIN);
+  return makeStorable(clipText(value, probe)).length > max;
+}
+
 function redactedLeaf(budget?: { left: number }): string {
   if (!budget) return REDACTED;
   if (budget.left <= 0) return "";
@@ -127,8 +367,13 @@ export function redactSecretsDeep(
   depth = 0,
   maxString = MAX_STRING,
   budget?: { left: number },
+  cut?: CutTracker,
 ): unknown {
-  if (depth > MAX_DEPTH) return "‹…›";
+  const track = cut && cut.only === undefined ? cut : undefined;
+  if (depth > MAX_DEPTH) {
+    track?.onCut();
+    return DEPTH_MARKER;
+  }
   if (value == null) return null;
   if (typeof value === "string") {
     // BOTH bounds apply, and the smaller wins. The budget alone would leave `maxString` dead
@@ -136,6 +381,7 @@ export function redactSecretsDeep(
     // ceiling stopped being consulted; `maxString` alone bounds no row. Repair, scrub and cut live
     // in `scrubbedClip` — this decides the LENGTH, that decides the order.
     const allowed = Math.min(maxString, budget ? budget.left : maxString);
+    if (track && wouldClip(value, allowed)) track.onCut();
     // NOTE: past exhaustion the leaf goes out EMPTY, marker and all, and this is the ONE place that
     // says so. `truncate` would emit `…[truncated]` BY ITSELF for every later field (keys are
     // unbounded), defeating the row bound; the marker on the string that spent the budget already
@@ -150,9 +396,10 @@ export function redactSecretsDeep(
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (typeof value === "bigint") return value.toString();
   if (Array.isArray(value)) {
+    if (track && value.length > MAX_ARRAY) track.onCut();
     return value
       .slice(0, MAX_ARRAY)
-      .map((v) => redactSecretsDeep(v, depth + 1, maxString, budget));
+      .map((v) => redactSecretsDeep(v, depth + 1, maxString, budget, track));
   }
   if (typeof value === "object") {
     const out: Record<string, unknown> = {};
@@ -172,7 +419,16 @@ export function redactSecretsDeep(
       Object.defineProperty(out, key, {
         value: SECRET_KEY_RE.test(key)
           ? redactedLeaf(budget)
-          : redactSecretsDeep(v, depth + 1, maxString, budget),
+          : redactSecretsDeep(
+              v,
+              depth + 1,
+              maxString,
+              budget,
+              track ??
+                (cut && depth === 0 && key === cut.only
+                  ? { onCut: cut.onCut }
+                  : undefined),
+            ),
         writable: true,
         enumerable: true,
         configurable: true,

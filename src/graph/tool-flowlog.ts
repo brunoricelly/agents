@@ -7,7 +7,7 @@ import { contentToText } from "@/graph/message-text";
 import { SKIP_REPLY_TOOL, skipReplyReasonOf } from "@/graph/silence";
 import { measureText } from "@/graph/token-count";
 import { HANDOFF_TOOL_NAME } from "@/graph/tools/catalog";
-import { sanitizeErrorMessage } from "@/lib/redact";
+import { redactSecretsUnbounded, sanitizeErrorMessage } from "@/lib/redact";
 import { emitFlowEvent, type FlowContext } from "@/modules/flowlog/service";
 import { type DeclaredKeys, describeShape } from "@/modules/flowlog/shape";
 
@@ -92,6 +92,30 @@ function failureCause(value: unknown, logValues: boolean): string {
 
 // A ToolMessage with status "error" is a tool-marked integration failure (failableTool/toolFailure),
 // logged as a failure although the model got a friendly string. Thrown errors take handleToolError.
+// The text a tool result is kept as. Plain text and a list of text blocks as the model read them; any
+// other shape (an object, or content blocks that are not all text, such as an MCP image) as JSON, so a
+// block `contentToText` would drop is kept rather than leaving an empty text that reads as whole. A
+// structured value is masked first, keys and string values, as its log line is.
+function keptText(value: unknown): string {
+  if (typeof value === "string") return value;
+  // Each block is scrubbed before the join: joining can glue a token to the previous block's last
+  // word, and the value patterns need the boundary the join removed.
+  if (Array.isArray(value) && value.every(isTextBlock)) {
+    return contentToText(redactSecretsUnbounded(value) as MessageContent);
+  }
+  return JSON.stringify(redactSecretsUnbounded(value)) ?? "";
+}
+
+function isTextBlock(block: unknown): boolean {
+  if (typeof block === "string") return true;
+  return (
+    !!block &&
+    typeof block === "object" &&
+    (block as { type?: unknown }).type === "text" &&
+    typeof (block as { text?: unknown }).text === "string"
+  );
+}
+
 export function isErrorToolOutput(output: unknown): boolean {
   return (
     !!output &&
@@ -141,8 +165,17 @@ export class ToolFlowLogger extends BaseCallbackHandler {
   // every call it made is the turn's degraded outcome.
   private readonly outcomes = new Map<
     string,
-    { failed: number; succeeded: number; cause: string; warned: boolean }
+    {
+      failed: number;
+      succeeded: number;
+      cause: string;
+      warned: boolean;
+      // A call succeeded AFTER the last failure: what the turn-errors message calls recovered.
+      recovered: boolean;
+    }
   >();
+  // Every tool the turn started, in the order of its first call, with how many calls it made.
+  private readonly called = new Map<string, number>();
   // Set by the first `settle`. A call still running when the turn ended (a deadline rejects before
   // LangChain delivers the tool's own end or error) reports after it, and is judged when it lands.
   private settled = false;
@@ -180,6 +213,7 @@ export class ToolFlowLogger extends BaseCallbackHandler {
   ): void {
     const tool = runName && runName.length > 0 ? runName : "tool";
     this.onToolStart?.();
+    this.called.set(tool, (this.called.get(tool) ?? 0) + 1);
     this.starts.set(runId, {
       tool,
       at: Date.now(),
@@ -197,6 +231,10 @@ export class ToolFlowLogger extends BaseCallbackHandler {
     this.starts.delete(runId);
     const failed = isErrorToolOutput(output);
     const value = toolOutputValue(output);
+    const resultText =
+      typeof value === "string" || Array.isArray(value)
+        ? contentToText(value as MessageContent)
+        : (JSON.stringify(value) ?? "");
     const retries = toolRetries(output);
     const cause = failed
       ? sanitizeErrorMessage(failureCause(value, this.logValues))
@@ -215,11 +253,7 @@ export class ToolFlowLogger extends BaseCallbackHandler {
         output: this.describe(value, null),
         // Logged whatever `logToolValues` says: a size is not customer data, and it is what tells which
         // tool inflated a turn's input.
-        resultSize: measureText(
-          typeof value === "string" || Array.isArray(value)
-            ? contentToText(value as MessageContent)
-            : (JSON.stringify(value) ?? ""),
-        ),
+        resultSize: measureText(resultText),
         ...(retries !== undefined ? { retries } : {}),
         // NOTE: Asked HERE and not at handleToolStart, because a model may emit `skip_reply`
         // alongside the tool that speaks (the documented parallel batch), and ToolNode runs a batch
@@ -229,7 +263,40 @@ export class ToolFlowLogger extends BaseCallbackHandler {
         ...this.handoffStamp(s.tool),
       },
       ...(failed ? { errorMessage: cause } : {}),
+      // The result whole, beside the cut `output`, when the agent keeps full turn detail.
+      // Only when values are logged: the size axis never widens the PII one, so a turn that logs
+      // shapes keeps no text anywhere.
+      ...(this.logValues && this.flow.fullDetailRetentionDays
+        ? { full: { kind: "tool_output" as const, text: keptText(value) } }
+        : {}),
     });
+  }
+
+  // The tools this turn started so far, first call first. A call still running counts: it started.
+  calledTools(): { name: string; calls: number }[] {
+    return [...this.called].map(([name, calls]) => ({ name, calls }));
+  }
+
+  // The tools that failed at least once this turn, first call first: how many calls failed, whether
+  // a call of the same tool succeeded after the last failure, and the last cause (sanitized).
+  failedTools(): {
+    name: string;
+    failed: number;
+    recovered: boolean;
+    cause: string;
+  }[] {
+    const out = [];
+    for (const name of this.called.keys()) {
+      const o = this.outcomes.get(name);
+      if (o && o.failed > 0)
+        out.push({
+          name,
+          failed: o.failed,
+          recovered: o.recovered,
+          cause: o.cause,
+        });
+    }
+    return out;
   }
 
   private tally(tool: string, failure: string | null): void {
@@ -238,11 +305,15 @@ export class ToolFlowLogger extends BaseCallbackHandler {
       succeeded: 0,
       cause: "",
       warned: false,
+      recovered: false,
     };
-    if (failure === null) o.succeeded += 1;
-    else {
+    if (failure === null) {
+      o.succeeded += 1;
+      if (o.failed > 0) o.recovered = true;
+    } else {
       o.failed += 1;
       o.cause = failure;
+      o.recovered = false;
     }
     this.outcomes.set(tool, o);
     if (this.settled) this.settleTool(tool, o);

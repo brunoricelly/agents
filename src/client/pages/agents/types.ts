@@ -54,6 +54,8 @@ export interface HandoffUiState {
 
 // One condition of a tool's rule, as the editor holds it.
 export interface ToolPreconditionCondition {
+  // Absent is "attribute", the kind every condition had before the customer's choice existed.
+  kind?: "attribute" | "customer_choice";
   scope: "conversation" | "contact";
   key: string;
   equals: string;
@@ -108,6 +110,7 @@ export interface GuardrailsRefusals {
   outputHandoffMessage: string | null;
   externalUrl: string | null;
   externalSecret: string | null;
+  groundingCredential: string | null;
 }
 
 export interface ToolRefusals {

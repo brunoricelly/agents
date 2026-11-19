@@ -1,5 +1,7 @@
 import { MODEL_PROVIDERS, type ModelConfig } from "@/graph/model-config";
 import { PROVIDER_DEFAULT_MODEL } from "@/graph/model-defaults";
+import { resolveModelOverride } from "@/graph/model-override";
+import { parseDbId } from "@/lib/db-id";
 import { clampToRange } from "@/lib/number-range";
 import { clipText } from "@/lib/text";
 import { GUARDRAIL_RANGES } from "@/modules/agents/number-ranges";
@@ -145,7 +147,45 @@ export interface GuardrailsConfig {
   output: GuardrailDirectionConfig;
   onFailure: GuardrailFailureMode;
   external: GuardrailExternalConfig;
+  factualGrounding: GuardrailGroundingConfig;
 }
+
+// What a factual-grounding trip does. `revise` gives the agent one more generation with the claims the
+// reviewer pointed out, and the revised reply is the one sent; `template` and `handoff` use the Output
+// direction's messages. `generated` and `silent` are not offered: the reviewer has no tools to write a
+// correct answer with, and silence would leave the customer unanswered on a false positive.
+export type GroundingAction = "observe" | "revise" | "template" | "handoff";
+export const GROUNDING_ACTIONS: readonly GroundingAction[] = [
+  "observe",
+  "revise",
+  "template",
+  "handoff",
+];
+
+// The factual-grounding output check (./grounding.ts, docs/factual-grounding.md). It runs only on a
+// turn in which one of `sourceTools` returned something. The reviewer is its own chat model when
+// `provider` is set, and the guardrails chat model (provider, model, key) when it is null.
+export interface GuardrailGroundingConfig {
+  enabled: boolean;
+  sourceTools: string[];
+  // Knowledge bases of the tenant whose READY documents the reviewer reads whole on every reviewed
+  // turn, as sources the agent did not have to consult (decimal ids, as the editor holds them).
+  referenceKnowledgeBaseIds: string[];
+  action: GroundingAction;
+  contextMessages: number;
+  // `revise` only: the rewrite may call the sources that are reads, up to the cap, and what it writes
+  // is reviewed once more. Off, the rewrite runs without tools and is not reviewed again.
+  reviseWithTools: boolean;
+  reviseMaxToolCalls: number;
+  provider: ModelConfig["provider"] | null;
+  model: string;
+  credentialRef: string | null;
+  baseURL: string | null;
+}
+
+export const MAX_SOURCE_TOOLS = 50;
+export const MAX_REFERENCE_KNOWLEDGE_BASES = 20;
+const MAX_TOOL_NAME_LEN = 128;
 
 // An endpoint the operator runs that judges a reply before it is delivered (./external.ts). Active
 // when guardrails are on and `url` is set; a block fires the output direction's action.
@@ -213,6 +253,19 @@ export const GUARDRAILS_DEFAULTS: GuardrailsConfig = {
   },
   onFailure: "pass",
   external: { url: null, credentialRef: null, sendToolValues: true },
+  factualGrounding: {
+    enabled: false,
+    sourceTools: [],
+    referenceKnowledgeBaseIds: [],
+    action: "observe",
+    contextMessages: 24,
+    reviseWithTools: true,
+    reviseMaxToolCalls: 3,
+    provider: null,
+    model: "",
+    credentialRef: null,
+    baseURL: null,
+  },
 };
 
 // The endpoint as stored, or null when it cannot be one: unparseable, not https, or carrying
@@ -358,6 +411,159 @@ export function guardrailCredentialRef(cfg: GuardrailsConfig): string | null {
     : cfg.credentialRef;
 }
 
+// Trimmed, deduplicated tool names, bounded in count and length.
+export function readSourceTools(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const item of v) {
+    const s = str(item);
+    if (s && s.length <= MAX_TOOL_NAME_LEN && !out.includes(s)) out.push(s);
+    if (out.length >= MAX_SOURCE_TOOLS) break;
+  }
+  return out;
+}
+
+// Decimal ids, deduplicated, bounded in count; anything else is dropped.
+export function readReferenceKnowledgeBaseIds(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const item of v) {
+    const s = typeof item === "number" ? String(item) : str(item);
+    const id = parseDbId(s);
+    if (id !== null && id > 0n && !out.includes(String(id)))
+      out.push(String(id));
+    if (out.length >= MAX_REFERENCE_KNOWLEDGE_BASES) break;
+  }
+  return out;
+}
+
+// Whether the check has anything to judge a reply against: a source tool, or a reference base.
+export function groundingHasSources(fg: GuardrailGroundingConfig): boolean {
+  return fg.sourceTools.length > 0 || fg.referenceKnowledgeBaseIds.length > 0;
+}
+
+function readGrounding(v: unknown): GuardrailGroundingConfig {
+  const b = v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+  const d = GUARDRAILS_DEFAULTS.factualGrounding;
+  const rawProvider = str(b.provider);
+  const provider =
+    rawProvider && (MODEL_PROVIDERS as readonly string[]).includes(rawProvider)
+      ? (rawProvider as ModelConfig["provider"])
+      : null;
+  return {
+    enabled: bool(b.enabled, d.enabled),
+    sourceTools: readSourceTools(b.sourceTools),
+    referenceKnowledgeBaseIds: readReferenceKnowledgeBaseIds(
+      b.referenceKnowledgeBaseIds,
+    ),
+    action: GROUNDING_ACTIONS.includes(b.action as GroundingAction)
+      ? (b.action as GroundingAction)
+      : d.action,
+    contextMessages: clampToRange(
+      b.contextMessages,
+      GUARDRAIL_RANGES.groundingContextMessages,
+      d.contextMessages,
+    ),
+    reviseWithTools: bool(b.reviseWithTools, d.reviseWithTools),
+    reviseMaxToolCalls: clampToRange(
+      b.reviseMaxToolCalls,
+      GUARDRAIL_RANGES.reviseMaxToolCalls,
+      d.reviseMaxToolCalls,
+    ),
+    // As stored: `resolveGroundingReviewer` decides what they mean, a model or a key without a
+    // provider included (refused there, as every other model override refuses it).
+    provider,
+    model: str(b.model) ?? "",
+    credentialRef: str(b.credentialRef),
+    baseURL: str(b.baseURL),
+  };
+}
+
+// The keys the reviewer may run on: its own credential's, and the guardrails chat model's (the model
+// it inherits from). "" when a credential is not configured or did not resolve.
+export interface GroundingReviewerKeys {
+  ownKey: string;
+  ownBaseUrl: string | null;
+  parentKey: string;
+  parentBaseUrl: string | null;
+}
+
+export type GroundingReviewerModel =
+  | {
+      runnable: true;
+      provider: ModelConfig["provider"];
+      model: string;
+      baseURL: string | null;
+      apiKey: string;
+    }
+  | {
+      runnable: false;
+      // `resolveModelOverride`'s refusal, or `credential_not_found` for a key that did not resolve.
+      reason: string;
+      provider: string;
+      model: string;
+    };
+
+// The chat model that reviews a turn for grounding, as an override of the guardrails chat model
+// (`resolveModelOverride`), exactly as the suggestion reviewer and the choice judge are of the
+// agent's: nothing set inherits it whole, its own fields are inherited one by one while the
+// destination is the same, a model or key without a provider is refused, and a keyless
+// `openai-compatible` endpoint runs on no key at all, never on the guardrails one.
+export function resolveGroundingReviewer(
+  cfg: GuardrailsConfig,
+  keys: GroundingReviewerKeys,
+): GroundingReviewerModel {
+  const fg = cfg.factualGrounding;
+  const r = resolveModelOverride(
+    {
+      provider: fg.provider,
+      model: fg.model,
+      credentialRef: fg.credentialRef,
+      baseURL: fg.baseURL,
+    },
+    {
+      provider: cfg.provider,
+      model: cfg.model,
+      baseURL: keys.parentBaseUrl ?? cfg.baseURL,
+    },
+    { ownCredentialBaseURL: keys.ownBaseUrl },
+  );
+  if (!r.runnable)
+    return {
+      runnable: false,
+      reason: r.reason ?? "unknown",
+      provider: r.provider,
+      model: r.model,
+    };
+  const apiKey =
+    r.credential === "own"
+      ? keys.ownKey
+      : r.credential === "agent"
+        ? keys.parentKey
+        : "";
+  // A key is missing only when a credential was configured and did not resolve. A guardrails model on
+  // a keyless OpenAI-compatible endpoint has no key to inherit, and the reviewer that inherits it
+  // runs keyless too, as the guardrails model does.
+  const keylessParent =
+    r.credential === "agent" &&
+    !cfg.credentialRef &&
+    r.provider === "openai-compatible";
+  if (r.credential !== "none" && !apiKey && !keylessParent)
+    return {
+      runnable: false,
+      reason: "credential_not_found",
+      provider: r.provider,
+      model: r.model,
+    };
+  return {
+    runnable: true,
+    provider: r.provider as ModelConfig["provider"],
+    model: r.model,
+    baseURL: r.baseURL,
+    apiKey,
+  };
+}
+
 export function readGuardrailsConfig(settings: unknown): GuardrailsConfig {
   const s =
     settings && typeof settings === "object"
@@ -389,5 +595,6 @@ export function readGuardrailsConfig(settings: unknown): GuardrailsConfig {
     output: readDirection(bag.output, GUARDRAILS_DEFAULTS.output),
     onFailure: bag.onFailure === "hold" ? "hold" : "pass",
     external: readExternal(bag.external),
+    factualGrounding: readGrounding(bag.factualGrounding),
   };
 }

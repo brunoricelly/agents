@@ -1,16 +1,30 @@
-import { Navigate } from "react-router";
+import { Route, Routes } from "react-router";
+import { DashboardsList } from "@/client/pages/dashboards/DashboardsList";
+import { DashboardTvPage } from "@/client/pages/dashboards/DashboardTvPage";
+import { DashboardView } from "@/client/pages/dashboards/DashboardView";
+import { DataSourcesPage } from "@/client/pages/dashboards/DataSourcesPage";
+import { PublicDashboardPage } from "@/client/pages/dashboards/PublicDashboardPage";
 
-// Em instâncias self-hosted, /dashboards redireciona diretamente para o Dashboard completo da plataforma.
-// biome-ignore lint/plugin/require-page-container: a redirect renders no page content.
+// biome-ignore lint/plugin/require-page-container: a router, not a page; each page it renders wraps itself.
 export function DashboardsRoutes() {
-  return <Navigate to="/" replace />;
+  return (
+    <Routes>
+      <Route index element={<DashboardsList />} />
+      {/* `_` is never in a slug, so no dashboard's address can be this page's. */}
+      <Route path="_sources" element={<DataSourcesPage />} />
+      <Route path=":slug" element={<DashboardView />} />
+    </Routes>
+  );
 }
 
-export function PublicDashboardRoute(_props: { tv?: boolean }) {
-  return <Navigate to="/" replace />;
+// A dashboard at its public address, `/d/<account>/<slug>`, outside the console's layout and its
+// sign-in: the page signs its own viewers in.
+export function PublicDashboardRoute({ tv = false }: { tv?: boolean }) {
+  return <PublicDashboardPage tv={tv} />;
 }
 
-// biome-ignore lint/plugin/require-page-container: a redirect renders no page content.
+// A dashboard's TV mode in the console, `/dashboards/<slug>/tv`, outside the console's layout.
+// biome-ignore lint/plugin/require-page-container: a full-screen page with no console frame.
 export function DashboardTvRoute() {
-  return <Navigate to="/" replace />;
+  return <DashboardTvPage />;
 }

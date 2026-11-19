@@ -37,6 +37,7 @@ import {
   assertCredentialRefsUsable,
   assertDecisionActionArgsUsable,
   assertPromptSize,
+  assertReferenceKnowledgeBasesUsable,
   assertResolveLabelsNotProtected,
   assertSettingsClosedValues,
   assertSettingsContactAuthRule,
@@ -46,6 +47,7 @@ import {
   assertSettingsProtectedLabels,
   assertSettingsRemovedFields,
   assertSettingsRetiredLabelKeys,
+  assertSettingsReviseToolCalls,
   assertSettingsTextSizes,
   assertSettingsToolPreconditions,
   getAgent,
@@ -103,6 +105,8 @@ export interface WriteDeps {
   // input against the accounts the deployment reports, and a preview that cannot reach that list
   // would approve ids the apply refuses.
   fetchProfile?: ListAccountsDeps["fetchProfile"];
+  // NOTE: injectable account read, for the identity `deployment_set_accounts` checks claims by.
+  fetchAccount?: ListAccountsDeps["fetchAccount"];
 }
 
 // The one id parser for every MCP surface, read and write alike. `BigInt("")` is 0n and
@@ -736,6 +740,9 @@ export async function agentSettingsSet(
         );
       }
     }
+    // The rewrite's cap against the agent's turn limit, which may come from the stored bag or this
+    // same patch: only the merged bag holds both.
+    assertSettingsReviseToolCalls(nextBag, current.settings);
     // PROJECTED, like the read — the same question asked in a third place. A client is expected to
     // reuse the preview's `after` (that is what a dry run is for), so a diff carrying the fields the
     // write refuses hands back a document that the apply rejects.
@@ -759,6 +766,12 @@ export async function agentSettingsSet(
         settings: current.settings,
       });
       await assertDecisionActionArgsUsable(
+        ctx,
+        nextBag,
+        current.settings,
+        base,
+      );
+      await assertReferenceKnowledgeBasesUsable(
         ctx,
         nextBag,
         current.settings,

@@ -20,7 +20,10 @@ import {
   ScrollText,
   ShieldCheck,
   Square,
+  StickyNote,
   Trash2,
+  UserCheck,
+  UserMinus,
   UserRoundCheck,
   Volume2,
 } from "lucide-react";
@@ -28,6 +31,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Button,
+  ChoiceCards,
   ComboBox,
   type ComboItem,
   CredentialPicker,
@@ -60,6 +64,7 @@ import { serverNow, serverNowDate } from "@/client/lib/serverClock";
 import { cn } from "@/client/lib/utils";
 import { isValidHttpUrl } from "@/client/lib/validation";
 import { pickVoiceSample, type VoiceSamples } from "@/client/lib/voiceSample";
+import { formatters } from "@/client/pages/admin/database/format";
 import { MODEL_FALLBACK_TIMEOUT_DEFAULT_MS } from "@/graph/fallback-settings";
 import { MODEL_PROVIDERS } from "@/graph/model-config";
 import { PROVIDER_DEFAULT_MODEL } from "@/graph/model-defaults";
@@ -73,7 +78,7 @@ import {
   type PromptRenderOpts,
 } from "@/graph/prompt";
 import { REPLY_AS_TEXT_TOOL } from "@/graph/tools/catalog";
-import type { NumberRange } from "@/lib/number-range";
+import { inRange, type NumberRange } from "@/lib/number-range";
 import { clipText } from "@/lib/text";
 import type { AgentMode } from "@/modules/agents/mode";
 import {
@@ -82,6 +87,7 @@ import {
   delayRange,
   LIMITS_RANGES,
   MODEL_FALLBACK_RANGES,
+  OBSERVABILITY_RANGES,
   SERVICE_WINDOW_RANGES,
   SPLIT_RANGES,
   TTS_SPEAKABLE_RANGES,
@@ -105,6 +111,7 @@ import {
 import { debugModesFrom } from "@/modules/flowlog/debug-mode";
 import {
   FULL_DETAIL_ARM_HOURS,
+  FULL_DETAIL_RETENTION_DEFAULT_DAYS,
   isFullDetailWindowOpen,
   type ObservabilityConfig,
 } from "@/modules/flowlog/settings";
@@ -136,6 +143,7 @@ import {
 import { watcherSectionUsed } from "./editorTabs";
 import { HighlightedPromptEditor } from "./HighlightedPromptEditor";
 import { type InboxLabelOption, LabelPicker } from "./LabelPicker";
+import { ModelOverrideFields } from "./ModelOverrideFields";
 import {
   fallbackIsConfigured,
   fallbackModelIsMissing,
@@ -390,6 +398,13 @@ export interface TakeoverState {
   onHumanReply: boolean;
 }
 
+// Mirrors agent.settings.conversationNotes / readConversationNotesConfig.
+export type ConversationNoteFormat = "off" | "activity" | "note";
+export interface ConversationNotesState {
+  toolsUsed: ConversationNoteFormat;
+  errors: ConversationNoteFormat;
+}
+
 // Which Chatwoot custom attributes the agent sees the CURRENT VALUES of (one key list per
 // scope). Mirrors agent.settings.attributeContext / readAttributeContextConfig.
 interface AttributeContextState {
@@ -496,6 +511,10 @@ interface BehaviorTabProps {
   setLimits: React.Dispatch<React.SetStateAction<LimitsState>>;
   takeover: TakeoverState;
   setTakeover: React.Dispatch<React.SetStateAction<TakeoverState>>;
+  conversationNotes: ConversationNotesState;
+  setConversationNotes: React.Dispatch<
+    React.SetStateAction<ConversationNotesState>
+  >;
   attributeContext: AttributeContextState;
   setAttributeContext: React.Dispatch<
     React.SetStateAction<AttributeContextState>
@@ -1624,6 +1643,45 @@ function FallbackTimeoutField({
   );
 }
 
+// What this agent's kept full turn detail is using, read again whenever the SAVED
+// retention changes, since only a save changes what the server keeps. Best-effort: a failed read
+// leaves the sentence out rather than showing a zero.
+function useFullDetailUsage(
+  agentId: string,
+  savedDays: number | null,
+): {
+  lines: number;
+  bytes: number;
+  effectiveDays: number | null;
+  logRetentionDays: number;
+} | null {
+  const [usage, setUsage] = useState<{
+    lines: number;
+    bytes: number;
+    effectiveDays: number | null;
+    logRetentionDays: number;
+  } | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: savedDays is the refetch trigger, not an input
+  useEffect(() => {
+    if (!agentId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { data } = await api.api.v1
+          .agents({ id: agentId })
+          ["full-detail-usage"].get();
+        if (!cancelled && data) setUsage(data);
+      } catch {
+        // NOTE: best-effort, see above.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId, savedDays]);
+  return usage;
+}
+
 export function BehaviorTab({
   agentId,
   agentName,
@@ -1679,6 +1737,8 @@ export function BehaviorTab({
   setLimits,
   takeover,
   setTakeover,
+  conversationNotes,
+  setConversationNotes,
   attributeContext,
   setAttributeContext,
   otherInboxes,
@@ -1800,6 +1860,25 @@ export function BehaviorTab({
   // re-derived once, exactly when the window closes.
   const [judgedAt, setJudgedAt] = useState(() => serverNowDate());
   const savedUntilMs = savedObservability.fullDetailUntil?.getTime() ?? null;
+  const fullDetailUsage = useFullDetailUsage(
+    agentId,
+    savedObservability.fullDetailRetentionDays,
+  );
+  // The days field's text while it is typed: the form holds a number, and an intermediate value
+  // ("" or "1" on the way to "14") must not be written into it. Re-synced whenever the form's
+  // block is replaced (load, discard, the switch, a valid keystroke): keyed on the object and not
+  // on the number, because a discard that puts back the same number must still clear a field left
+  // empty, or the field keeps blocking Save.
+  const [retentionDraft, setRetentionDraft] = useState(
+    String(observability.fullDetailRetentionDays ?? ""),
+  );
+  useEffect(() => {
+    setRetentionDraft((d) =>
+      Number(d) === observability.fullDetailRetentionDays && d.trim() !== ""
+        ? d
+        : String(observability.fullDetailRetentionDays ?? ""),
+    );
+  }, [observability]);
   const formUntilMs = observability.fullDetailUntil?.getTime() ?? null;
   // The deadlines are TRIGGERS here, not reads: the body uses neither, and their changing is the
   // whole signal.
@@ -1924,17 +2003,6 @@ export function BehaviorTab({
     credentialRef: memory.credentialRef,
     baseURL: memory.baseURL,
   };
-  const memorySource = overridePickerSource(
-    memoryOverride,
-    agentModel,
-    memoryCredBaseUrl,
-  );
-  const memoryEffectiveProvider = memory.provider || agentModelProvider;
-  const memoryNeedsOwnCredential = overrideNeedsOwnCredential(
-    memoryOverride,
-    agentModel,
-    memoryCredBaseUrl,
-  );
   // The endpoint half of the same resolution, and the reason it is here rather than only on the
   // field: the summariser is the second override in this tab, and the first one already blocks the
   // save on both of these. A section that renders the picker without them saves a configuration the
@@ -2092,6 +2160,11 @@ export function BehaviorTab({
       id: "takeover",
       icon: UserRoundCheck,
       label: t("editor.takeover", "When a person answers"),
+    },
+    {
+      id: "conversationNotes",
+      icon: StickyNote,
+      label: t("editor.conversationNotes", "Notes in the conversation"),
     },
     {
       id: "limits",
@@ -3764,14 +3837,82 @@ export function BehaviorTab({
                     )
               }
             />
+            {!contactAuth.enabled && (
+              <p className="text-text-muted text-xs">
+                {watcher
+                  ? t(
+                      "editor.contactAuthOffWatcher",
+                      "Off: this agent observes every conversation on its inboxes.",
+                    )
+                  : t(
+                      "editor.contactAuthOff",
+                      "Off: this agent answers every contact on its inboxes.",
+                    )}
+              </p>
+            )}
             {contactAuth.enabled && (
               <>
+                <FormField
+                  group
+                  label={
+                    watcher
+                      ? t(
+                          "editor.contactAuthRuleEffectWatcher",
+                          "This agent observes",
+                        )
+                      : t("editor.contactAuthRuleEffect", "This agent serves")
+                  }
+                >
+                  <ChoiceCards
+                    value={
+                      contactAuth.ruleEffect === "exclude" ? "exclude" : "serve"
+                    }
+                    onChange={(v) =>
+                      setContactAuth({ ...contactAuth, ruleEffect: v })
+                    }
+                    aria-label={
+                      watcher
+                        ? t(
+                            "editor.contactAuthRuleEffectWatcher",
+                            "This agent observes",
+                          )
+                        : t("editor.contactAuthRuleEffect", "This agent serves")
+                    }
+                    className="sm:grid-cols-2"
+                    options={[
+                      {
+                        value: "serve",
+                        icon: UserCheck,
+                        title: t(
+                          "editor.contactAuthRuleEffectServeTitle",
+                          "Only who meets the conditions",
+                        ),
+                        hint: t(
+                          "editor.contactAuthRuleEffectServeHint",
+                          "Everyone else is refused.",
+                        ),
+                      },
+                      {
+                        value: "exclude",
+                        icon: UserMinus,
+                        title: t(
+                          "editor.contactAuthRuleEffectExcludeTitle",
+                          "Everyone, except who meets the conditions",
+                        ),
+                        hint: t(
+                          "editor.contactAuthRuleEffectExcludeHint",
+                          "To leave a few contacts out, like the team's own numbers.",
+                        ),
+                      },
+                    ]}
+                  />
+                </FormField>
                 <FormField
                   group
                   label={t("editor.contactAuthConditions", "Conditions")}
                   help={t(
                     "editor.contactAuthConditionsHelp",
-                    "Decided here, from what Chatwoot already holds for the contact and the conversation (the conversation type, a label, a list of phones or identifiers, an attribute), with no service to host and no cost. Checked on every message, so an edit takes effect on the next one.",
+                    "Decided here, from what Chatwoot already holds for the contact and the conversation (the conversation type, a label, a list of phones or identifiers, an attribute), with no service to host and no cost.\n\nThey can name who the agent serves, or who it stays out of (for example the team's own numbers). Checked on every message, so an edit takes effect on the next one.",
                   )}
                 >
                   <ContactAuthConditionList
@@ -4117,6 +4258,46 @@ export function BehaviorTab({
           </Section>
 
           <Section
+            id="conversationNotes"
+            hidden={watcher}
+            icon={StickyNote}
+            title={t("editor.conversationNotes", "Notes in the conversation")}
+            help={t(
+              "editor.conversationNotesHelp",
+              "Notes and messages the agent leaves in the Chatwoot conversation for your team. The customer never sees them, and the agent does not read them back on later turns.",
+            )}
+          >
+            <NoteFormatField
+              label={t(
+                "editor.conversationNotesToolsUsed",
+                "Tools used in each turn",
+              )}
+              help={t(
+                "editor.conversationNotesToolsUsedHelp",
+                "One message per turn that used a tool, with the tool names only. What each tool was given and returned stays out, since it can carry the customer's data; the Logs page shows it.",
+              )}
+              value={conversationNotes.toolsUsed}
+              onChange={(v) =>
+                setConversationNotes({ ...conversationNotes, toolsUsed: v })
+              }
+            />
+            <NoteFormatField
+              label={t(
+                "editor.conversationNotesErrors",
+                "Errors in the middle of a turn",
+              )}
+              help={t(
+                "editor.conversationNotesErrorsHelp",
+                "When a tool fails, only the fallback model answers or a guardrail holds the reply, and the turn still ends, one message per turn says what failed, a short reason and whether the turn recovered, with a link to the turn on the Logs page. The same failure is not repeated.",
+              )}
+              value={conversationNotes.errors}
+              onChange={(v) =>
+                setConversationNotes({ ...conversationNotes, errors: v })
+              }
+            />
+          </Section>
+
+          <Section
             id="limits"
             icon={Gauge}
             title={t("editor.limits", "Execution limits")}
@@ -4277,146 +4458,40 @@ export function BehaviorTab({
                     )}
                   </p>
                 )}
-                <FormField label={t("editor.provider", "Provider")}>
-                  <Select
-                    value={memory.provider}
-                    onChange={(e) =>
-                      setMemory((prev) => ({
-                        ...prev,
-                        ...overrideProviderChanged(
-                          {
-                            provider: prev.provider,
-                            model: prev.model,
-                            credentialRef: prev.credentialRef,
-                            baseURL: prev.baseURL,
-                          },
-                          e.target.value,
-                        ),
-                      }))
-                    }
-                  >
-                    <option value="">
-                      {t("editor.memorySameAsAgent", "Same as the agent")}
-                    </option>
-                    {MODEL_PROVIDERS.map((p) => (
-                      <option key={p} value={p}>
-                        {providerLabel(p, t)}
-                      </option>
-                    ))}
-                  </Select>
-                </FormField>
-                <FormField
-                  label={t("editor.credential", "API key")}
-                  error={refusals.memoryCredential}
-                  description={t(
+                <ModelOverrideFields
+                  value={{
+                    provider: memory.provider,
+                    model: memory.model,
+                    credentialRef: memory.credentialRef,
+                    baseURL: memory.baseURL,
+                  }}
+                  onChange={(update) =>
+                    setMemory((prev) => ({
+                      ...prev,
+                      ...update({
+                        provider: prev.provider,
+                        model: prev.model,
+                        credentialRef: prev.credentialRef,
+                        baseURL: prev.baseURL,
+                      }),
+                    }))
+                  }
+                  parent={agentModel}
+                  credBaseUrl={memoryCredBaseUrl}
+                  credentialError={refusals.memoryCredential ?? undefined}
+                  sameAsLabel={t(
+                    "editor.memorySameAsAgent",
+                    "Same as the agent",
+                  )}
+                  credentialHint={t(
                     "editor.memoryCredentialHint",
                     "Required when summaries use another provider; without its own key, the attendance is not summarized.",
                   )}
-                  group
-                >
-                  <CredentialPicker
-                    value={memory.credentialRef}
-                    onChange={(v) =>
-                      setMemory((prev) => ({
-                        ...prev,
-                        ...overridePicked(
-                          {
-                            provider: prev.provider,
-                            model: prev.model,
-                            credentialRef: prev.credentialRef,
-                            baseURL: prev.baseURL,
-                          },
-                          "credentialRef",
-                          v,
-                          agentModelProvider,
-                        ),
-                      }))
-                    }
-                    required={memoryNeedsOwnCredential}
-                    compatibleTypes={credentialCompat.model(
-                      memoryEffectiveProvider,
-                    )}
-                    defaultCreateType={
-                      credentialCompat.model(memoryEffectiveProvider)[0]
-                    }
-                    ariaLabel={t("editor.credential", "API key")}
-                  />
-                </FormField>
-                <FormField label={t("editor.model", "Model")} group>
-                  <ModelPicker
-                    value={memory.model}
-                    onChange={(v) =>
-                      setMemory((prev) => ({
-                        ...prev,
-                        ...overridePicked(
-                          {
-                            provider: prev.provider,
-                            model: prev.model,
-                            credentialRef: prev.credentialRef,
-                            baseURL: prev.baseURL,
-                          },
-                          "model",
-                          v,
-                          agentModelProvider,
-                        ),
-                      }))
-                    }
-                    provider={memoryEffectiveProvider}
-                    credentialRef={memorySource.credentialRef || undefined}
-                    baseURL={memorySource.baseURL || undefined}
-                    // NOTE: blank inherits the AGENT's model while the provider is unchanged, and
-                    // only falls back to the provider default once it differs. The placeholder has
-                    // to say the same thing, or the operator reads one model here and another runs.
-                    placeholder={
-                      memoryEffectiveProvider === agentModelProvider
-                        ? t("editor.memorySameAsAgent", "Same as the agent")
-                        : undefined
-                    }
-                  />
-                </FormField>
-                {(memoryEffectiveProvider === "openai-compatible" ||
-                  !!memoryCredBaseUrl ||
-                  !!memory.baseURL.trim()) && (
-                  <FormField
-                    label={t("editor.baseURL", "Base URL")}
-                    description={
-                      memoryCredBaseUrl
-                        ? t(
-                            "editor.baseURLFromCredential",
-                            "Defined by the selected credential.",
-                          )
-                        : t(
-                            "editor.memoryBaseURLHint",
-                            "Required for OpenAI-compatible endpoints, unless the credential already carries one.",
-                          )
-                    }
-                    error={
-                      memoryBaseUrlUnsupported
-                        ? t(
-                            "editor.baseURLNotSentByProvider",
-                            "This provider does not send a base URL: the request would go to its own endpoint instead. Pick a credential without one, or use an OpenAI-compatible provider.",
-                          )
-                        : memoryBaseUrlInvalid && memory.baseURL.trim()
-                          ? t(
-                              "common.invalidUrl",
-                              "Must be a valid http(s) URL.",
-                            )
-                          : null
-                    }
-                  >
-                    <Input
-                      value={memoryCredBaseUrl ?? memory.baseURL}
-                      onChange={(e) =>
-                        setMemory((prev) => ({
-                          ...prev,
-                          baseURL: e.target.value,
-                        }))
-                      }
-                      disabled={!!memoryCredBaseUrl}
-                      placeholder="https://api.groq.com/openai/v1"
-                    />
-                  </FormField>
-                )}
+                  baseURLHint={t(
+                    "editor.memoryBaseURLHint",
+                    "Required for OpenAI-compatible endpoints, unless the credential already carries one.",
+                  )}
+                />
               </div>
             )}
             <SwitchField
@@ -4701,6 +4776,91 @@ export function BehaviorTab({
                     })
                 : null}
             </p>
+            <SwitchField
+              checked={observability.fullDetailRetentionDays !== null}
+              onCheckedChange={(v) =>
+                setObservability((o) => ({
+                  ...o,
+                  fullDetailRetentionDays: v
+                    ? FULL_DETAIL_RETENTION_DEFAULT_DAYS
+                    : null,
+                }))
+              }
+              label={t(
+                "editor.observabilityRetention",
+                "Keep each turn's full detail",
+              )}
+              help={t(
+                "editor.observabilityRetentionHelp",
+                "Log lines cut each tool result and the system prompt at 2,000 characters. Turn this on to also keep them whole for the days you choose, so a complaint that arrives days later can be checked against what the agent actually received. They show on the conversation page.\n\nTool results are kept only while “Log the values sent to tools” is on. Identical results are stored once, and the detail is deleted on its own when the days run out.",
+              )}
+            />
+            {observability.fullDetailRetentionDays !== null && (
+              <FormField
+                label={t("editor.observabilityRetentionDays", "Days to keep")}
+                description={
+                  fullDetailUsage
+                    ? t("editor.observabilityRetentionDaysHint", {
+                        defaultValue:
+                          "{{min}}-{{max}}. Never longer than the Logs retention ({{log}} days).",
+                        min: OBSERVABILITY_RANGES.fullDetailRetentionDays.min,
+                        max: OBSERVABILITY_RANGES.fullDetailRetentionDays.max,
+                        log: fullDetailUsage.logRetentionDays,
+                      })
+                    : t("editor.observabilityRetentionDaysRange", {
+                        defaultValue: "{{min}}-{{max}}.",
+                        min: OBSERVABILITY_RANGES.fullDetailRetentionDays.min,
+                        max: OBSERVABILITY_RANGES.fullDetailRetentionDays.max,
+                      })
+                }
+              >
+                <NumberInput
+                  range={OBSERVABILITY_RANGES.fullDetailRetentionDays}
+                  value={retentionDraft}
+                  onChange={(e) => {
+                    setRetentionDraft(e.target.value);
+                    const n = Number(e.target.value);
+                    if (
+                      e.target.value.trim() !== "" &&
+                      inRange(n, OBSERVABILITY_RANGES.fullDetailRetentionDays)
+                    )
+                      setObservability((o) => ({
+                        ...o,
+                        fullDetailRetentionDays: n,
+                      }));
+                  }}
+                  className="w-24 text-sm"
+                />
+              </FormField>
+            )}
+            {/* State, not help: what the SAVED setting is using now, which is how a retention meant
+                to stay on is watched (docs/ui.md, Where help goes). */}
+            {fullDetailUsage &&
+              (savedObservability.fullDetailRetentionDays !== null ||
+                fullDetailUsage.lines > 0) && (
+                <p className="text-text-secondary text-xs">
+                  {savedObservability.fullDetailRetentionDays !== null
+                    ? t("editor.observabilityRetentionUsage", {
+                        defaultValue:
+                          "Keeping {{days}} days. In use: {{size}} for {{count}} log lines.",
+                        days:
+                          fullDetailUsage.effectiveDays ??
+                          savedObservability.fullDetailRetentionDays,
+                        size: formatters(i18n.language).bytes(
+                          fullDetailUsage.bytes,
+                        ),
+                        count: fullDetailUsage.lines,
+                      })
+                    : t("editor.observabilityRetentionUsageOff", {
+                        defaultValue:
+                          "Off. Still in use until it expires: {{size}} for {{count}} log lines.",
+                        size: formatters(i18n.language).bytes(
+                          fullDetailUsage.bytes,
+                        ),
+                        count: fullDetailUsage.lines,
+                      })}
+                </p>
+              )}
           </Section>
 
           <Section
@@ -4904,5 +5064,54 @@ export function BehaviorTab({
         onOpenPlayground={onOpenPlayground}
       />
     </div>
+  );
+}
+
+// One kind of conversation note: the same three formats and the same words about them for every kind,
+// after what that kind says.
+function NoteFormatField({
+  label,
+  help,
+  value,
+  onChange,
+}: {
+  label: string;
+  help: string;
+  value: ConversationNoteFormat;
+  onChange: (v: ConversationNoteFormat) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <FormField
+      label={label}
+      help={`${help}\n\n${t(
+        "editor.conversationNoteFormatHelp",
+        "An activity message is a gray line in the timeline that notifies nobody. A private note stands out to whoever handles the conversation. The customer sees neither.",
+      )}\n\n${t(
+        "editor.conversationNoteFormatActivityContact",
+        "In the current Chatwoot version, an activity message shows as sent by the contact, and in a follow-up it also updates the contact's last activity.",
+      )}`}
+    >
+      <Select
+        value={value}
+        onChange={(e) => onChange(e.target.value as ConversationNoteFormat)}
+      >
+        <option value="off">
+          {t("editor.conversationNoteFormatOff", "Do not show")}
+        </option>
+        <option value="activity">
+          {t(
+            "editor.conversationNoteFormatActivity",
+            "Activity message (discreet, notifies nobody)",
+          )}
+        </option>
+        <option value="note">
+          {t(
+            "editor.conversationNoteFormatNote",
+            "Private note (stands out to the team)",
+          )}
+        </option>
+      </Select>
+    </FormField>
   );
 }

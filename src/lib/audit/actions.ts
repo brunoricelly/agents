@@ -25,12 +25,21 @@ export const AUDIT_ACTIONS = [
   "alert_channel.update",
   "api_key.create",
   "api_key.revoke",
+  // BRANDING IS A PRO SURFACE, and the list has to be edition-aware for the same reason the code is:
+  // `tests/modules/audit-actions.test.ts` requires every entry to have a producer under `src/`, and
+  // the Free tree has none for these. Left unmarked they would be values an operator can pick that
+  // can never match, in the edition that cannot write them.
+  "branding_asset.clear",
+  "branding_asset.set",
+  "branding.set",
   "business_hours.create",
   "business_hours.delete",
   "business_hours.update",
-  "branding.asset_clear",
-  "branding.asset_set",
-  "branding.update",
+  "client_app.create",
+  "client_app.delete",
+  "client_app.secret_revoke",
+  "client_app.secret_rotate",
+  "client_app.update",
   "code_tool.create",
   "code_tool.delete",
   "code_tool.update",
@@ -46,6 +55,24 @@ export const AUDIT_ACTIONS = [
   "credential.create",
   "credential.delete",
   "credential.update",
+  // Dashboards are a Pro surface: in the Free tree nothing writes these.
+  "dashboard.create",
+  "dashboard.delete",
+  "dashboard.reorder",
+  "dashboard.update",
+  "dashboard.viewers_update",
+  "dashboard_embed.create",
+  "dashboard_embed.revoke",
+  "dashboard_embed.rotate",
+  "dashboard_embed.update",
+  "dashboard_panel.create",
+  "dashboard_panel.delete",
+  "dashboard_panel.update",
+  "dashboard_source.create",
+  "dashboard_source.delete",
+  "dashboard_source.update",
+  "dashboard_viewer.revoke",
+  "dashboard_viewer.sign_in",
   "deployment.connect",
   "deployment.disconnect",
   "deployment.rotate_token",
@@ -114,9 +141,6 @@ export const AUDIT_ACTIONS = [
   "occurrence_monitor.created",
   "occurrence_monitor.deleted",
   "occurrence_monitor.updated",
-  "tenant.create",
-  "tenant.delete",
-  "tenant.update",
   "tenant_settings.approval_link_set",
   "tenant_settings.company_set",
   "tenant_settings.embedding_set",
@@ -126,6 +150,10 @@ export const AUDIT_ACTIONS = [
   "tenant_settings.proactive_breaker_set",
   // An admin reopening the proactive breaker after a trip.
   "proactive_breaker.resume",
+  // Tenant management is the fleet's, and the fleet console is Pro.
+  "tenant.create",
+  "tenant.delete",
+  "tenant.update",
   "tool.create",
   "tool.delete",
   "tool.renamed_by_upgrade",
@@ -150,6 +178,11 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 export const RENAMED_AUDIT_ACTIONS: ReadonlyMap<string, AuditAction> = new Map([
   ["mcp_oauth_consent_denied", "mcp_oauth_consent.deny"],
   ["mcp_oauth_consent_granted", "mcp_oauth_consent.grant"],
+  // BE DIGITAL 1.53 spellings of the branding actions, adopted from Pro's vocabulary in 1.60.1:
+  // rows written by that runtime keep these names, and a saved filter must still find them.
+  ["branding.update", "branding.set"],
+  ["branding.asset_set", "branding_asset.set"],
+  ["branding.asset_clear", "branding_asset.clear"],
 ]);
 
 export function canonicalAuditAction(action: string): string {
@@ -162,21 +195,25 @@ export function canonicalAuditAction(action: string): string {
 // "no entries match". `api_key.*` and `mcp_oauth_consent.*` are absent on purpose: they write `null`
 // only for a fleet-scoped key or consent, so on a tenant trail they do match.
 export const FLEET_LEVEL_ACTIONS: readonly AuditAction[] = [
-  "branding.asset_clear",
-  "branding.asset_set",
-  "branding.update",
+  "branding.set",
+  "branding_asset.clear",
+  "branding_asset.set",
   "instance_alert_channel.create",
   "instance_alert_channel.delete",
   "instance_alert_channel.update",
   "instance_alert_threshold.reset",
   "instance_alert_threshold.set",
-  "tenant.create",
-  "tenant.delete",
   "mcp_approval.revoke",
   "mcp_client.create",
   "mcp_client.delete",
   "mcp_client.update",
   "mcp_token.revoke",
+  // `tenant.update` is NOT here, and the sweep is what said so: it is keyed on the tenant that
+  // CHANGED, so a rename lands on that tenant's own trail. Only the two that cannot be are fleet —
+  // a create has no trail to join yet, and a delete recorded against the tenant it deletes is
+  // erased by the same cascade.
+  "tenant.create",
+  "tenant.delete",
 ];
 
 export function isFleetLevelAction(action: string): boolean {

@@ -16,7 +16,7 @@ const APP_VERSION = process.env.BUN_PUBLIC_VERSION || pkg.version || "";
 
 // Distribution edition. Defaults to "full" so the master and any plain `bun run build` yield the
 // Full app; the Free derivation flips the fallback to "free" (# @edition-arg).
-const EDITION = process.env.BUN_PUBLIC_EDITION || "free";
+const EDITION = process.env.BUN_PUBLIC_EDITION || "full";
 const CDN_URL = process.env.BUN_PUBLIC_CDN_URL || "";
 
 // Names this frontend to the server and to the open tabs (scripts/lib/build-id.ts). Handed the

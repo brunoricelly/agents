@@ -34,6 +34,8 @@ const PICKER = "options for a console picker, read live to fill a form field";
 const PLAYGROUND =
   "playground session plumbing for the console chat; agent_playground is the MCP turn";
 const TRANSPORT = "the MCP transport itself";
+const CLIENT_CHANNEL =
+  "a turn whose tools run in the host application's browser; an MCP client has no page to run them";
 const CALL_AUDIO =
   "a call's audio over a WebSocket, in real time; the MCP transport carries JSON turns";
 
@@ -45,6 +47,9 @@ export const ROUTE_COVERAGE: Record<string, Coverage> = {
   },
   "GET /v1/agents/:id/config-health": { tool: "agent_config_health" },
   "GET /v1/agents/:id/call-floor": { tool: "agent_call_floor" },
+  "GET /v1/agents/:id/full-detail-usage": {
+    gap: "what one agent's kept full turn detail is using; the setting itself is on agent_settings_get",
+  },
   "POST /v1/agents/:id/call-floor": {
     none: "measures the console editor's unsaved tool set; an MCP client has no draft, it saves the grants and reads agent_call_floor",
   },
@@ -59,6 +64,14 @@ export const ROUTE_COVERAGE: Record<string, Coverage> = {
   "POST /v1/agents/import": { tool: "agent_import" },
   "GET /v1/agents/:id/tool-selections": { tool: "agent_tools_get" },
   "POST /v1/agents/:id/playground": { tool: "agent_playground" },
+  "POST /v1/agents/:id/client/turn": { none: CLIENT_CHANNEL },
+  "POST /v1/sdk/:app/turn": { none: CLIENT_CHANNEL },
+  "POST /v1/sdk/:app/transcribe": { none: CLIENT_CHANNEL },
+  "GET /v1/sdk/:app/threads": { none: CLIENT_CHANNEL },
+  "GET /v1/sdk/:app/threads/:threadId/messages": { none: CLIENT_CHANNEL },
+  "POST /v1/sdk/:app/session": { none: CLIENT_CHANNEL },
+  "POST /v1/sdk/:app/session/claim": { none: CLIENT_CHANNEL },
+  "GET /v1/sdk/agent.js": { none: CLIENT_CHANNEL },
   "POST /v1/agents/:id/playground/call": { none: CALL_AUDIO },
   "POST /v1/agents/:id/calls/check": {
     gap: "whether a voice agent's calls are set up on ElevenLabs, and why not",
@@ -88,6 +101,13 @@ export const ROUTE_COVERAGE: Record<string, Coverage> = {
   "PATCH /v1/alert-channels/:id": { tool: "alert_channel_update" },
   "DELETE /v1/alert-channels/:id": { tool: "alert_channel_delete" },
   "POST /v1/alert-channels/:id/test": { tool: "alert_channel_test" },
+  "GET /v1/client-apps/": { tool: "client_app_list" },
+  "GET /v1/client-apps/:id": { tool: "client_app_list" },
+  "POST /v1/client-apps/": { none: SECRET },
+  "PATCH /v1/client-apps/:id": { tool: "client_app_update" },
+  "DELETE /v1/client-apps/:id": { tool: "client_app_delete" },
+  "POST /v1/client-apps/:id/secrets": { none: SECRET },
+  "DELETE /v1/client-apps/:id/secrets/:kid": { tool: "client_app_key_revoke" },
   "GET /v1/api-keys/": { tool: "api_key_list" },
   "POST /v1/api-keys/": { none: SECRET },
   "DELETE /v1/api-keys/:id": { tool: "api_key_revoke" },
@@ -180,6 +200,59 @@ export const ROUTE_COVERAGE: Record<string, Coverage> = {
   "POST /v1/documents/": { gap: "issue a document outside a conversation" },
   "POST /v1/documents/:id/revoke": { gap: "revoke an issued document" },
   "GET /v1/documents/:id/pdf": { none: BINARY },
+  "GET /v1/dashboards/": { tool: "dashboard_list" },
+  "POST /v1/dashboards/": { tool: "dashboard_create" },
+  "POST /v1/dashboards/query": { tool: "dashboard_query_preview" },
+  "GET /v1/dashboards/sources": { tool: "dashboard_source_list" },
+  "POST /v1/dashboards/sources": { tool: "dashboard_source_create" },
+  "GET /v1/dashboards/sources/:sourceId": { tool: "dashboard_source_get" },
+  "PATCH /v1/dashboards/sources/:sourceId": {
+    tool: "dashboard_source_update",
+  },
+  "DELETE /v1/dashboards/sources/:sourceId": {
+    tool: "dashboard_source_delete",
+  },
+  "POST /v1/dashboards/sources/:sourceId/test": {
+    tool: "dashboard_source_test",
+  },
+  "GET /v1/dashboards/slug/:slug": { tool: "dashboard_get" },
+  "GET /v1/dashboards/:id": { tool: "dashboard_get" },
+  "PATCH /v1/dashboards/:id": { tool: "dashboard_update" },
+  "DELETE /v1/dashboards/:id": { tool: "dashboard_delete" },
+  "POST /v1/dashboards/:id/panels": { tool: "dashboard_panel_add" },
+  "PUT /v1/dashboards/:id/panels/order": { tool: "dashboard_panels_reorder" },
+  "PATCH /v1/dashboards/:id/panels/:panelId": {
+    tool: "dashboard_panel_update",
+  },
+  "DELETE /v1/dashboards/:id/panels/:panelId": {
+    tool: "dashboard_panel_remove",
+  },
+  "GET /v1/dashboards/:id/panels/:panelId/data": {
+    tool: "dashboard_panel_data",
+  },
+  "GET /v1/dashboards/:id/panels/:panelId/row-themes": {
+    tool: "dashboard_row_themes",
+  },
+  "GET /v1/dashboards/:id/panels/:panelId/themes/:themeId/conversations": {
+    tool: "dashboard_theme_conversations",
+  },
+  "GET /v1/dashboards/:id/viewers": { tool: "dashboard_viewers_get" },
+  "PUT /v1/dashboards/:id/viewers": { tool: "dashboard_viewers_set" },
+  "POST /v1/dashboards/:id/viewers/:viewerId/revoke": {
+    tool: "dashboard_viewer_revoke",
+  },
+  "POST /v1/dashboards/:id/embed-links": {
+    tool: "dashboard_embed_link_create",
+  },
+  "PATCH /v1/dashboards/:id/embed-links/:linkId": {
+    tool: "dashboard_embed_link_update",
+  },
+  "POST /v1/dashboards/:id/embed-links/:linkId/rotate": {
+    tool: "dashboard_embed_link_rotate",
+  },
+  "POST /v1/dashboards/:id/embed-links/:linkId/revoke": {
+    tool: "dashboard_embed_link_revoke",
+  },
   "GET /v1/experiments/": { tool: "experiment_list" },
   "GET /v1/experiments/:id": { tool: "experiment_get" },
   "GET /v1/experiments/:id/results": { tool: "experiment_results" },
@@ -334,6 +407,7 @@ export const ROUTE_COVERAGE: Record<string, Coverage> = {
   "GET /v1/meta": { none: META },
   "GET /v1/instance-health/": { tool: "instance_health_get" },
   "GET /v1/instance-health/channels": { tool: "instance_alert_channel_list" },
+  "GET /v1/instance-health/database": { tool: "instance_database_get" },
   // Without the url and secret, filled in the console from the answer's fillAt link.
   "POST /v1/instance-health/channels": {
     tool: "instance_alert_channel_create",
@@ -364,6 +438,9 @@ export const ROUTE_COVERAGE: Record<string, Coverage> = {
   "GET /v1/conversations/chatwoot-link": { none: CHATWOOT_LINK },
   "GET /v1/conversations/:id": { tool: "conversation_get" },
   "GET /v1/conversations/:id/messages": { tool: "conversation_messages" },
+  "GET /v1/conversations/:id/tool-results/:lineId": {
+    gap: "one tool call's kept whole result, for the conversation page's toggle; conversation_get says whether it is kept and its length",
+  },
   "GET /v1/conversations/:id/media": { none: BINARY },
   "POST /v1/conversations/:id/handoff": { tool: "conversation_handoff" },
   "POST /v1/conversations/:id/return": { tool: "conversation_return" },
@@ -385,9 +462,6 @@ export const ROUTE_COVERAGE: Record<string, Coverage> = {
   "GET /v1/metrics/health": { gap: "model latency and logged problems" },
   "GET /v1/metrics/follow-ups": { gap: "follow-up activity" },
   "GET /v1/metrics/knowledge": { gap: "knowledge suggestion activity" },
-  "GET /v1/metrics/stream": {
-    none: "the console's progressive view of the same figures; a tool answers once, from the same kept days",
-  },
   "GET /v1/metrics/filter-options": {
     gap: "the dashboard filter's agent and inbox options",
   },

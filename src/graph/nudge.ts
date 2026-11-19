@@ -35,6 +35,11 @@ import {
   contactAuthHasEndpointStage,
   contactAuthHasRuleStage,
 } from "@/modules/contact-auth/settings";
+import { postToolsUsedNote } from "@/modules/conversation-notes/tools-used";
+import {
+  postTurnErrors,
+  TurnErrors,
+} from "@/modules/conversation-notes/turn-errors";
 import { recordResolutionOrigin } from "@/modules/conversations/record-resolution";
 import { approvalNoticesForTurn } from "@/modules/documents/approval";
 import { emitCapacityWait } from "@/modules/flowlog/capacity";
@@ -87,6 +92,10 @@ import {
   spendCeilingVerdict,
 } from "@/modules/spend-ceiling/service";
 import { recordTurnDelivery } from "@/modules/turn-limit/service";
+import {
+  hiddenNotesDetail,
+  hiddenNotesThisTurn,
+} from "./anthropic-progress-notes";
 import {
   attendanceHasStarted,
   claimAttendanceBoundary,
@@ -580,16 +589,26 @@ export function renderNudge(
 interface NudgeClosing {
   flow: FlowContext | null;
   sentIds: () => number[];
-  // The outcome line (`markFollowUp`) was written, and it carries the same two fields.
-  written: boolean;
+  // The outcome line (`markFollowUp`), once the turn chose its outcome. Written at the very end,
+  // after the tools-used note, so the messages it names and its time include that note.
+  outcomeLine: (() => void) | null;
   // The turn reached the model. Before that, a gate that stops the turn (stale, not owned, a refused
   // contact) ran nothing and owes no line, unless it left a message.
   generating: boolean;
+  // The audited prompt of the generation, set when the turn reaches the model: the closing line keeps
+  // it whole when the agent keeps full turn detail, whichever way the turn ended.
+  promptAudit: string | null;
   // Records a turn whose only customer-facing send was a tool's (an ack, a file), once, at the end.
   recordToolSpeech: () => Promise<void>;
   // Gives back the proactive limit's reservation when nothing reached the customer, after the tool
   // speech above has had its chance to claim it.
   releaseReservation: () => Promise<void>;
+  // The private note naming the tools the turn ran, when the agent asks for one. Posted last, so it
+  // reads below whatever the turn sent.
+  toolsUsedNote: () => Promise<void>;
+  // The message naming what the turn survived, when the agent asks for one. Only on a turn that
+  // returned: one that throws is retried or lost, and a lost one writes the failure note.
+  turnErrors: () => Promise<void>;
 }
 
 // EVERY PROACTIVE TURN CLOSES ON ONE LINE. The outcome line carries the messages the turn created
@@ -604,20 +623,30 @@ export async function runAgentNudge(
   const closing: NudgeClosing = {
     flow: null,
     sentIds: () => [],
-    written: false,
+    outcomeLine: null,
     generating: false,
+    promptAudit: null,
     recordToolSpeech: async () => {},
     releaseReservation: async () => {},
+    toolsUsedNote: async () => {},
+    turnErrors: async () => {},
   };
+  let threw = false;
   try {
     return await runAgentNudgeBody(params, closing, turnStartedAt);
+  } catch (err) {
+    threw = true;
+    throw err;
   } finally {
     await closing.recordToolSpeech();
     await closing.releaseReservation();
+    await closing.toolsUsedNote();
+    if (!threw) await closing.turnErrors();
     const sentMessageIds = closing.sentIds();
-    if (
+    if (closing.outcomeLine) {
+      closing.outcomeLine();
+    } else if (
       closing.flow &&
-      !closing.written &&
       (closing.generating || sentMessageIds.length > 0)
     ) {
       emitFlowEvent(closing.flow, {
@@ -628,9 +657,18 @@ export async function runAgentNudge(
           turnMs: Math.round(performance.now() - turnStartedAt),
           ...(sentMessageIds.length > 0 ? { sentMessageIds } : {}),
         },
+        ...promptCapture(closing),
       });
     }
   }
+}
+
+function promptCapture(closing: NudgeClosing): {
+  full?: { kind: "system_prompt"; text: string };
+} {
+  return closing.promptAudit === null
+    ? {}
+    : { full: { kind: "system_prompt", text: closing.promptAudit } };
 }
 
 async function runAgentNudgeBody(
@@ -810,6 +848,7 @@ async function runAgentNudgeBody(
     // debug mode reaches it the same way; left out, a follow-up's tool line would be cut at 2,000
     // while a reply's was not, with nothing in the settings saying so.
     fullDetail: cfg.fullDetail,
+    fullDetailRetentionDays: cfg.fullDetailRetentionDays,
   };
   // OUR SIDE SPOKE. A nudge claims no customer message, so the reply marks never see it, and a
   // conversation answered only by one would read as unanswered to `ourSideHasSpoken` (the follow-up
@@ -884,27 +923,29 @@ async function runAgentNudgeBody(
   // What the client below noted, once it exists. Before it does, the turn has created nothing.
   let sentIds: () => number[] = () => [];
   const markFollowUp = (outcome: RunAgentNudgeOutcome): void => {
-    closing.written = true;
-    const origin = nudgeOrigin(params.nudge);
-    emitFlowEvent(flow, {
-      stage: "generate",
-      status: "ok",
-      detail: {
-        trigger: params.nudge.source,
-        outcome,
-        ...(params.nudge.step != null ? { step: params.nudge.step } : {}),
-        origin,
-        // Set only by a send that reached the customer, so a note or a silence carries none.
-        ...(sentMessageId !== null ? { messageId: sentMessageId } : {}),
-        // NOTE: every message the turn created, the note included, and how long it took: what the
-        // conversation screen hangs the turn's usage on.
-        ...(sentIds().length > 0 ? { sentMessageIds: sentIds() } : {}),
-        turnMs: Math.round(performance.now() - turnStartedAt),
-        ...(origin === "event" && params.nudge.integrationInstanceId
-          ? { integrationInstanceId: params.nudge.integrationInstanceId }
-          : {}),
-      },
-    });
+    closing.outcomeLine = () => {
+      const origin = nudgeOrigin(params.nudge);
+      emitFlowEvent(flow, {
+        stage: "generate",
+        status: "ok",
+        detail: {
+          trigger: params.nudge.source,
+          outcome,
+          ...(params.nudge.step != null ? { step: params.nudge.step } : {}),
+          origin,
+          // Set only by a send that reached the customer, so a note or a silence carries none.
+          ...(sentMessageId !== null ? { messageId: sentMessageId } : {}),
+          // NOTE: every message the turn created, the note included, and how long it took: what the
+          // conversation screen hangs the turn's usage on.
+          ...(sentIds().length > 0 ? { sentMessageIds: sentIds() } : {}),
+          turnMs: Math.round(performance.now() - turnStartedAt),
+          ...(origin === "event" && params.nudge.integrationInstanceId
+            ? { integrationInstanceId: params.nudge.integrationInstanceId }
+            : {}),
+        },
+        ...promptCapture(closing),
+      });
+    };
   };
 
   // 2. Client + tools (network, outside the tx). The bot token is the persona's, so the
@@ -1842,7 +1883,12 @@ async function runAgentNudgeBody(
                 return handed ? "handed" : "failed";
               },
             },
-            { buildNativeTools, mcp: params.deps?.mcp, flow },
+            {
+              buildNativeTools,
+              mcp: params.deps?.mcp,
+              flow,
+              signal: params.signal,
+            },
           ),
         );
 
@@ -1856,6 +1902,8 @@ async function runAgentNudgeBody(
     { conversationId: cfg.conversationDbId, threadId: params.threadId },
     base,
   );
+  // What this turn survives, for the turn-errors message the closing block posts.
+  const turnErrors = new TurnErrors();
   const graph = await buildModelAndGraph(cfg, tools, {
     standingNotices,
     makeModel: params.deps?.makeModel,
@@ -1876,7 +1924,8 @@ async function runAgentNudgeBody(
     signal: params.signal,
     // NOTE: the same line the reactive turn leaves: a proactive send that only worked on the second
     // attempt must not read like a clean one in the Logs.
-    onModelRetry: ({ attempt, provider, model }) =>
+    onModelRetry: ({ attempt, provider, model }) => {
+      turnErrors.modelRetried();
       emitFlowEvent(flow, {
         stage: "generate",
         level: "info",
@@ -1889,13 +1938,16 @@ async function runAgentNudgeBody(
         // NOTE: written before the retry runs; a retry that also comes back empty fails the send,
         // and that is the line that alerts.
         detail: { retriedEmptyResponse: attempt, willRetry: true },
-      }),
+      });
+    },
     // A fallback that ANSWERS produces a successful turn, so nothing else on it would ever say the
     // primary was down: the reply went out, the customer was served, and the only trace would be a
     // usage row under another model's name. Warn rather than info — this is the operator's one
     // signal that a provider they are paying for is not taking their traffic.
-    onModelFallback: (info) =>
-      emitFallbackAnswered(flow, "generate", cfg.mc.provider, info),
+    onModelFallback: (info) => {
+      turnErrors.fallbackAnswered(info);
+      emitFallbackAnswered(flow, "generate", cfg.mc.provider, info);
+    },
     // NOTE: the turn's real ending when there was a second provider and it failed too. ATTRIBUTION,
     // not a second alarm, so `info` while `status` stays "error": the `generate` stage around this
     // call emits its OWN error when the turn throws, and alert coalescing keys on (channel, stage,
@@ -1964,6 +2016,30 @@ async function runAgentNudgeBody(
     tools,
     handedOff: () => handoffState.completed === true,
   });
+  if (cfg.turnErrors !== "off") {
+    const format = cfg.turnErrors;
+    closing.turnErrors = async () => {
+      await postTurnErrors({
+        client,
+        conversationId,
+        format,
+        items: turnErrors.items(toolLogger.failedTools()),
+        flow,
+      });
+    };
+  }
+  if (cfg.toolsUsedNote !== "off") {
+    const toolsFormat = cfg.toolsUsedNote;
+    closing.toolsUsedNote = async () => {
+      await postToolsUsedNote({
+        client,
+        conversationId,
+        format: toolsFormat,
+        called: toolLogger.calledTools(),
+        flow,
+      });
+    };
+  }
   const callbacks = [
     ...buildCallbacks(cfg, {
       tenantId,
@@ -2049,7 +2125,10 @@ async function runAgentNudgeBody(
       cfg: cfg.guardrails,
       apiKey: cfg.guardrailsApiKey,
       credentialBaseUrl: cfg.guardrailsCredentialBaseUrl,
-      announce: chatwootNoteSink(client, conversationId),
+      announce: async (r) => {
+        turnErrors.guardrail(r);
+        await chatwootNoteSink(client, conversationId)(r);
+      },
       flow,
       systemPrompt: cfg.systemPrompt,
       makeModel: params.deps?.makeModel,
@@ -2515,6 +2594,7 @@ async function runAgentNudgeBody(
         : [];
     const carriedHandback = handbackDeferred && owesHandbackNote(before);
     closing.generating = true;
+    closing.promptAudit = cfg.systemPromptAudit;
     result = await graph
       .invoke(
         {
@@ -2704,6 +2784,13 @@ async function runAgentNudgeBody(
     // Silence via the explicit sentinel / narrated-emptiness guard (never post that), else strip any
     // stray sentinel occurrence from a real reply so it can't leak into the customer message.
     const drafted = proactiveReply(lastAssistantText(result.messages));
+    const hiddenNotes = hiddenNotesThisTurn(result.messages as BaseMessage[]);
+    if (hiddenNotes.length > 0)
+      emitFlowEvent(flow, {
+        stage: "generate",
+        status: "ok",
+        detail: hiddenNotesDetail(hiddenNotes, cfg.logToolValues),
+      });
     // An approved document is owed to the customer whatever the agent wrote: a silence there would
     // keep the PDF the team just released.
     const silent = drafted.silent && !approved;

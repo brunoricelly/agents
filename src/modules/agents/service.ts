@@ -42,6 +42,7 @@ import {
 } from "@/modules/agents/audit-projection";
 import { readBehaviorSettings } from "@/modules/agents/behavior-settings";
 import { collectCredentialRefWrites } from "@/modules/agents/credential-paths";
+import { readLimitsConfig } from "@/modules/agents/limits";
 import { protectedResolveLabels } from "@/modules/agents/resolve-labels";
 import {
   BEHAVIOR_PATCH_SHAPE,
@@ -82,6 +83,7 @@ import {
 import { ensureTenantSweep } from "@/modules/followups/handlers";
 import { readFollowUpConfig } from "@/modules/followups/settings";
 import { readSnoozedFollowUpConfig } from "@/modules/followups/snoozed-settings";
+import { readGuardrailsConfig } from "@/modules/guardrails/settings";
 import { getCatalogEntry } from "@/modules/integrations/catalog";
 import {
   getToolpackToolNames,
@@ -1789,7 +1791,11 @@ function canonicalPrecondition(raw: unknown): string {
   const parsed = parseToolPreconditionList(raw);
   if (parsed) {
     return JSON.stringify(
-      parsed.map((c) => [c.kind, c.scope, c.key, c.equals ?? null]),
+      parsed.map((c) =>
+        c.kind === "attribute"
+          ? [c.kind, c.scope, c.key, c.equals ?? null]
+          : [c.kind],
+      ),
     );
   }
   return `raw:${JSON.stringify(raw) ?? "undefined"}`;
@@ -1928,6 +1934,45 @@ function rawSignatureField(settings: unknown, field: string): unknown {
   return (sg as Record<string, unknown>)[field];
 }
 
+// The factual-grounding rewrite spends calls from the turn's own budget, so its cap cannot exceed the
+// agent's `limits.maxToolCalls` (the schema holds both to 1..50, `GUARDRAIL_RANGES`). Asked of the
+// MERGED bag, since the limit lives in another block, and only when this write introduces or changes
+// the cap (from what the agent runs with): lowering the turn limit later does not refuse a save of the Behavior tab, because the
+// rewrite's room is also clamped at runtime to what the turn has left (src/graph/graph.ts). A value
+// of the wrong type is left to the schema, which answers it with its own sentence.
+export function assertSettingsReviseToolCalls(
+  settings: unknown,
+  stored: unknown,
+): void {
+  const next = reviseMaxToolCallsAt(settings);
+  if (typeof next !== "number" || !Number.isInteger(next)) return;
+  // Against the value the agent RUNS with, the reader's default included: the console's form writes
+  // the default 3 back on every Guardrails save, and an agent whose turn limit is 1 or 2 must still
+  // save a change that has nothing to do with the rewrite.
+  if (next === readGuardrailsConfig(stored).factualGrounding.reviseMaxToolCalls)
+    return;
+  const limit = readLimitsConfig(settings).maxToolCalls;
+  if (next <= limit) return;
+  const max = String(limit);
+  throw new InvalidSettingsValueError(
+    "guardrails.factualGrounding.reviseMaxToolCalls",
+    {
+      message: `a number of at most ${max}`,
+      key: "errors.settingsExpectedAtMost",
+      params: { max },
+    },
+    String(next),
+    422,
+  );
+}
+
+function reviseMaxToolCallsAt(settings: unknown): unknown {
+  const fg = plainObject(
+    plainObject(plainObject(settings)?.guardrails)?.factualGrounding,
+  );
+  return fg?.reviseMaxToolCalls;
+}
+
 export function assertSettingsDebugWindow(
   settings: unknown,
   stored: unknown,
@@ -1983,6 +2028,65 @@ export async function assertCredentialRefsUsable(
 ): Promise<void> {
   await runScopedOn(base, ctx, (db) =>
     assertCredentialRefsResolve(db, next, stored),
+  );
+}
+
+// The factual-grounding reference bases a write introduces must be knowledge bases of this tenant
+// (the scoped read cannot see another tenant's). Only ids absent from the stored bag are asked: a base
+// deleted after it was picked does not make an unrelated save fail, and the runtime reads none of it.
+async function assertReferenceKnowledgeBases(
+  db: ScopedDb,
+  settings: unknown,
+  stored: unknown,
+): Promise<void> {
+  dedupeReferenceKnowledgeBaseIds(settings);
+  const before = new Set(referenceKnowledgeBaseIdsIn(stored));
+  const added = referenceKnowledgeBaseIdsIn(settings).filter(
+    (id) => !before.has(id),
+  );
+  if (added.length === 0) return;
+  const ids = added.flatMap((id) => parseDbId(id) ?? []);
+  const found = await db.knowledgeBase.count({ where: { id: { in: ids } } });
+  if (found !== new Set(added).size)
+    throw new NotFoundError(
+      "knowledge base not found",
+      "errors.knowledgeBaseNotFound",
+    );
+}
+
+// A repeated id is stored once: the published schema cannot say "no repeats", so the write does not
+// refuse one, and a repeat would only show on read.
+function dedupeReferenceKnowledgeBaseIds(settings: unknown): void {
+  const fg = (
+    (settings as { guardrails?: { factualGrounding?: unknown } } | null)
+      ?.guardrails as { factualGrounding?: unknown } | undefined
+  )?.factualGrounding as { referenceKnowledgeBaseIds?: unknown } | undefined;
+  if (fg && Array.isArray(fg.referenceKnowledgeBaseIds))
+    fg.referenceKnowledgeBaseIds = [...new Set(fg.referenceKnowledgeBaseIds)];
+}
+
+function referenceKnowledgeBaseIdsIn(settings: unknown): string[] {
+  const fg = (
+    (settings as { guardrails?: { factualGrounding?: unknown } } | null)
+      ?.guardrails as { factualGrounding?: unknown } | undefined
+  )?.factualGrounding as { referenceKnowledgeBaseIds?: unknown } | undefined;
+  const ids = fg?.referenceKnowledgeBaseIds;
+  return Array.isArray(ids)
+    ? ids.filter(
+        (id): id is string => typeof id === "string" && parseDbId(id) !== null,
+      )
+    : [];
+}
+
+// The reference-bases half of a preview, as the apply asks it.
+export async function assertReferenceKnowledgeBasesUsable(
+  ctx: TenantContext,
+  settings: unknown,
+  stored: unknown,
+  base: PrismaClient = basePrisma,
+): Promise<void> {
+  await runScopedOn(base, ctx, (db) =>
+    assertReferenceKnowledgeBases(db, settings, stored),
   );
 }
 
@@ -2276,6 +2380,7 @@ export async function updateAgentAndGrants(
     assertSettingsContactAuthRule(rest.settings, before?.settings);
     assertSettingsContactFields(rest.settings, before?.settings);
     assertSettingsServiceWindow(rest.settings, before?.settings);
+    assertSettingsReviseToolCalls(rest.settings, before?.settings);
     assertSettingsRetiredLabelKeys(rest.settings);
     keepCallsSystemFields(rest.settings, before?.settings);
     stripRetiredNoteFlagInPlace(rest.settings);
@@ -2308,6 +2413,7 @@ export async function updateAgentAndGrants(
       settings: before?.settings,
     });
     await assertDecisionActionArgs(db, rest.settings, before?.settings);
+    await assertReferenceKnowledgeBases(db, rest.settings, before?.settings);
     // See settingsForStorage: what is STORED is normalized on the way in, on every write path, not
     // only when it is read back.
     const normalizedSettings = settingsForStorage(rest.settings);
@@ -2541,6 +2647,7 @@ export function assertAgentCreatable(input: AgentCreate): {
   assertSettingsContactAuthRule(input.settings, undefined);
   assertSettingsContactFields(input.settings, undefined);
   assertSettingsServiceWindow(input.settings, undefined);
+  assertSettingsReviseToolCalls(input.settings, undefined);
   assertSettingsRetiredLabelKeys(input.settings);
   stripRetiredNoteFlagInPlace(input.settings);
   stripDerivedFullDetailInPlace(input.settings);
@@ -2610,6 +2717,7 @@ export async function createAgent(
     // Rewrites `data` in place; both bags below read from it.
     await assertCredentialRefsResolve(db, data, {});
     await assertDecisionActionArgs(db, data.settings, undefined);
+    await assertReferenceKnowledgeBases(db, data.settings, undefined);
     const createShape = {
       enabled: data.enabled ?? true,
       // NOTE: New agents are born in test mode (operator opt-in before going live).
