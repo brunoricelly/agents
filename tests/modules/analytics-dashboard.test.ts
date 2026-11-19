@@ -60,6 +60,7 @@ const WEEK: DashboardFilter = {
   since: new Date("2026-09-01T00:00:00Z"),
   until: new Date("2026-09-08T00:00:00Z"),
   tz: "UTC",
+  flowLogNow: new Date("2026-09-08T00:00:00Z").getTime(),
 };
 
 interface Fx {
@@ -842,6 +843,7 @@ describe.skipIf(!dbUp)("the view's boundaries", () => {
     since: new Date("2026-09-02T00:00:00Z"),
     until: new Date("2026-09-03T00:00:00Z"),
     tz: "UTC",
+    flowLogNow: new Date("2026-09-08T00:00:00Z").getTime(),
   };
   const row = (
     f: Fx,
@@ -1407,7 +1409,12 @@ describe.skipIf(!dbUp)("the view's boundaries", () => {
       (
         await getHandoffReasons(
           ctx(ex.tenantId),
-          { since: new Date(since), until: new Date(until), tz: "UTC" },
+          {
+            since: new Date(since),
+            until: new Date(until),
+            tz: "UTC",
+            flowLogNow: new Date("2026-09-08T00:00:00Z").getTime(),
+          },
           appDb,
         )
       ).totals.find((t) => t.cause === "person")?.conversations ?? 0;
@@ -1541,6 +1548,7 @@ describe.skipIf(!dbUp)("the view's boundaries", () => {
         since: new Date("2026-09-20T00:00:00Z"),
         until: new Date("2026-09-22T00:00:00Z"),
         tz: "UTC",
+        flowLogNow: new Date("2026-09-25T00:00:00Z").getTime(),
       },
       appDb,
     );
