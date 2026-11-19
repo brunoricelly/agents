@@ -63,7 +63,26 @@ function fakeDb(seed: TenantRow[] = []) {
           }
           return 1;
         },
+        // The service locks the tenant row (`SELECT ... FOR UPDATE`) and the Chatwoot deployment
+        // before it reads, so the fake answers the lock queries with no rows.
+        $queryRaw: async () => [],
         tenant: {
+          updateMany: async ({
+            where,
+            data,
+          }: {
+            where: { id: bigint };
+            data: { name?: string };
+          }) => {
+            const row = tenants.get(where.id);
+            if (
+              !row ||
+              (scopedTenantId !== null && where.id !== scopedTenantId)
+            )
+              return { count: 0 };
+            tenants.set(where.id, { ...row, ...data });
+            return { count: 1 };
+          },
           create: async ({
             data,
           }: {
@@ -115,6 +134,16 @@ function fakeDb(seed: TenantRow[] = []) {
             const updated = { ...row, ...data };
             tenants.set(where.id, updated);
             return structuredClone(updated);
+          },
+          deleteMany: async ({ where }: { where: { id: bigint } }) => {
+            const row = tenants.get(where.id);
+            if (
+              !row ||
+              (scopedTenantId !== null && where.id !== scopedTenantId)
+            )
+              return { count: 0 };
+            tenants.delete(where.id);
+            return { count: 1 };
           },
           delete: async ({ where }: { where: { id: bigint } }) => {
             const row = tenants.get(where.id);

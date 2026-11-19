@@ -93,6 +93,15 @@ const fetchProfile = async () => ({
   ],
 });
 
+// The Pro account-claim fence now verifies each account's own immutable creation instant in addition
+// to reading /profile. Keep this test entirely off the network and give every fixture account a
+// distinct, stable identity.
+const fetchAccount = async ({ accountId }: { accountId: number }) => ({
+  id: accountId,
+  created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, accountId % 60)).toISOString(),
+});
+const accountDeps = { fetchProfile, fetchAccount };
+
 function stubClient(over: Record<string, unknown> = {}) {
   const calls: string[] = [];
   const client = {
@@ -481,7 +490,7 @@ describe.skipIf(!dbUp)("the channel family records its own changes", () => {
     await setConnectedAccounts(
       ctx(),
       [1, 2],
-      { fetchProfile, makeClient: stubClient().makeClient },
+      { ...accountDeps, makeClient: stubClient().makeClient },
       appDb,
     );
     // The choice AND what it did, which are not the same fact: a reader who saw only the choice
@@ -509,7 +518,7 @@ describe.skipIf(!dbUp)("the channel family records its own changes", () => {
     await setConnectedAccounts(
       ctx(),
       [1, 2],
-      { fetchProfile, makeClient: stubClient().makeClient },
+      { ...accountDeps, makeClient: stubClient().makeClient },
       appDb,
     );
     expect(await rows()).toEqual([]);
@@ -523,7 +532,7 @@ describe.skipIf(!dbUp)("the channel family records its own changes", () => {
     await setConnectedAccounts(
       ctx(),
       [1, 2, 3],
-      { fetchProfile, makeClient: stubClient().makeClient },
+      { ...accountDeps, makeClient: stubClient().makeClient },
       appDb,
     );
     const inst = await suDb.chatwootInstance.findFirstOrThrow({
@@ -542,7 +551,7 @@ describe.skipIf(!dbUp)("the channel family records its own changes", () => {
     await setConnectedAccounts(
       ctx(),
       [1, 2, 3],
-      { fetchProfile, makeClient: stubClient().makeClient },
+      { ...accountDeps, makeClient: stubClient().makeClient },
       afterSnapshot(appDb, () =>
         reconnectChatwootInstance(ctx(), inst.id, appDb),
       ),
@@ -579,7 +588,7 @@ describe.skipIf(!dbUp)("the channel family records its own changes", () => {
     await setConnectedAccounts(
       ctx(),
       [1, 2],
-      { fetchProfile, makeClient: stubClient().makeClient },
+      { ...accountDeps, makeClient: stubClient().makeClient },
       afterSnapshot(appDb, () =>
         softDisconnectChatwootInstance(ctx(), inst.id, appDb),
       ),
@@ -605,7 +614,7 @@ describe.skipIf(!dbUp)("the channel family records its own changes", () => {
     await setConnectedAccounts(
       ctx(),
       [1, 2, 3],
-      { fetchProfile, makeClient: stubClient().makeClient },
+      { ...accountDeps, makeClient: stubClient().makeClient },
       auditFailingOn(appDb, "deployment.set_accounts"),
     );
     // The effect landed, and so did the row for the account that moved. Only the choice is missing.
@@ -1548,7 +1557,7 @@ describe.skipIf(!dbUp)("the channel family records its own changes", () => {
     await setConnectedAccounts(
       ctx(),
       [7311],
-      { fetchProfile, makeClient: stubClient().makeClient },
+      { ...accountDeps, makeClient: stubClient().makeClient },
       staged,
     );
     const live = await suDb.chatwootInstance.findMany({
