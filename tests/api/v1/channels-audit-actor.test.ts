@@ -104,7 +104,19 @@ mock.module("@/modules/chatwoot/management", () => ({
     real.disconnectChatwootDeployment(ctx, app),
   ),
   setConnectedAccounts: mock((ctx: TenantContext, ids: number[]) =>
-    real.setConnectedAccounts(ctx, ids, { fetchProfile, makeClient }, app),
+    real.setConnectedAccounts(
+      ctx,
+      ids,
+      {
+        fetchProfile,
+        fetchAccount: async ({ accountId }: { accountId: number }) => ({
+          id: accountId,
+          created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, accountId % 60)).toISOString(),
+        }),
+        makeClient,
+      },
+      app,
+    ),
   ),
   softDisconnectChatwootInstance: mock((ctx: TenantContext, id: bigint) =>
     real.softDisconnectChatwootInstance(ctx, id, app),
