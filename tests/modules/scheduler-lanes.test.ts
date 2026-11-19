@@ -109,6 +109,7 @@ const EXPECTED_LANE: Record<SchedulerJobKind, SchedulerLane> = {
   NOTHING_TO_ANSWER: "shared",
   SUGGESTION_REVIEW: "shared",
   CLIENT_ANON_SWEEP: "shared",
+  DASHBOARD_LOG_FACTS_BACKFILL: "shared",
   DOCUMENT_APPROVAL_EXPIRY: "shared",
   DOCUMENT_APPROVAL_OUTCOME: "shared",
 };
@@ -159,6 +160,7 @@ const EXPECTED_SPENDS_PROVIDER: Record<SchedulerJobKind, boolean> = {
   NOTHING_TO_ANSWER: false,
   SUGGESTION_REVIEW: true,
   CLIENT_ANON_SWEEP: false,
+  DASHBOARD_LOG_FACTS_BACKFILL: false,
   DOCUMENT_APPROVAL_EXPIRY: false,
   DOCUMENT_APPROVAL_OUTCOME: true,
 };
@@ -210,6 +212,7 @@ const EXPECTED_TRAFFIC_PROPORTIONAL: Record<SchedulerJobKind, boolean> = {
   NOTHING_TO_ANSWER: true,
   SUGGESTION_REVIEW: true,
   CLIENT_ANON_SWEEP: false,
+  DASHBOARD_LOG_FACTS_BACKFILL: false,
   DOCUMENT_APPROVAL_EXPIRY: true,
   // One per decided or expired request, and an expiry arms a whole backlog at once.
   DOCUMENT_APPROVAL_OUTCOME: true,
@@ -254,6 +257,7 @@ const EXPECTED_DELETE_ON_DONE: Record<SchedulerJobKind, boolean> = {
   NOTHING_TO_ANSWER: true,
   SUGGESTION_REVIEW: false,
   CLIENT_ANON_SWEEP: false,
+  DASHBOARD_LOG_FACTS_BACKFILL: false,
   DOCUMENT_APPROVAL_EXPIRY: true,
   DOCUMENT_APPROVAL_OUTCOME: true,
 };
@@ -304,6 +308,7 @@ const EXPECTED_DEATH_LEVEL: Record<
   NOTHING_TO_ANSWER: "warn",
   SUGGESTION_REVIEW: "warn",
   CLIENT_ANON_SWEEP: "error",
+  DASHBOARD_LOG_FACTS_BACKFILL: "warn",
   DOCUMENT_APPROVAL_EXPIRY: "warn",
   DOCUMENT_APPROVAL_OUTCOME: "error",
 };

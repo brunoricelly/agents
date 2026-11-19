@@ -188,6 +188,7 @@ describe("behavior-settings — observability", () => {
     expect(readBehaviorSettings({}).observability).toEqual({
       logToolValues: false,
       fullDetail: false,
+      fullDetailRetentionDays: null,
       fullDetailUntil: null,
     });
   });
@@ -201,6 +202,7 @@ describe("behavior-settings — observability", () => {
     // persisted, or a bag can say "armed" an hour after the window closed.
     expect(next.observability).toEqual({
       logToolValues: true,
+      fullDetailRetentionDays: null,
       fullDetailUntil: null,
     });
     // The limits block was not named, so it is stored exactly as it was, defaults left unwritten.

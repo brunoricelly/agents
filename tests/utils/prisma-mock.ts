@@ -128,6 +128,9 @@ interface PrismaMockClient {
     count: typeof mockEndedSessionCount;
     findMany: (...args: unknown[]) => Promise<unknown>;
   };
+  clientApp: {
+    findUnique: (...args: unknown[]) => Promise<unknown>;
+  };
   tenantUser: {
     findMany: (...args: unknown[]) => Promise<unknown>;
   };
@@ -158,6 +161,12 @@ export const prismaMock: PrismaMockClient = {
   endedSession: {
     count: mockEndedSessionCount,
     findMany: () => Promise.resolve([]),
+  },
+  // The SDK routes (src/api/v1/sdk.controller.ts) resolve the client app before anything else. An
+  // unknown public id answers `null`, which they refuse like any unknown app, so a probe stops at
+  // the boundary under test instead of dying on a model the mock never had.
+  clientApp: {
+    findUnique: () => Promise.resolve(null),
   },
   tenantUser: {
     findMany: () => Promise.resolve(lastPerson?.memberships ?? []),

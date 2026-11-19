@@ -89,6 +89,9 @@ const CLIENT_IDENTICAL_BY_DESIGN: readonly string[] = [
   // Brand and product names. A proper noun is not translated in any language.
   "alerts.type.discord",
   "documents.company.logo",
+  // Pro-only branding keys (the Pro tree ships them; the pin below counts them per edition).
+  "branding.faviconTitle",
+  "branding.logoTitle",
   "edition.pro",
   "integrations.catalog.ASAAS.label",
   "integrations.catalog.CHATWOOT_ERP.label",

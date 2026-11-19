@@ -250,6 +250,8 @@ function renderContactAuth(
       setObservability: noop,
       sendImage: { allowedHosts: "" },
       takeover: { onHumanReply: true },
+      conversationNotes: { toolsUsed: "off", errors: "off" },
+      setConversationNotes: noop,
       otherInboxes: readOtherInboxesState({}),
       setOtherInboxes: noop,
       setTakeover: noop,
