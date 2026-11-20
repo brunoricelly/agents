@@ -5,6 +5,7 @@ import {
   Gauge,
   Globe,
   KeyRound,
+  LayoutDashboard,
   LibraryBig,
   LifeBuoy,
   MessagesSquare,
@@ -121,6 +122,13 @@ export const NAV_ITEMS: NavItem[] = [
     labelKey: "nav.resources",
     defaultLabel: "Components",
     icon: LibraryBig,
+    requireAdmin: true,
+  },
+  {
+    to: "/dashboards",
+    labelKey: "nav.dashboards",
+    defaultLabel: "Dashboards",
+    icon: LayoutDashboard,
     requireAdmin: true,
   },
   {

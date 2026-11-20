@@ -1,5 +1,6 @@
 import { Inbox as InboxIcon, Loader2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { IS_FREE } from "@/client/lib/env";
+import { type FormEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import {
@@ -566,7 +567,7 @@ export function ChannelsTab({
         )}
       </DataBoundary>
 
-      {clientChannelEnabled && <ClientAppsSection agentId={agentId} />}
+      {(clientChannelEnabled || IS_FREE) && <ClientAppsSection agentId={agentId} />}
 
       <ConfirmDialog modal={confirm} />
       <ConfirmDialog modal={replaceBotConfirm} />
